@@ -124,6 +124,7 @@ enum TiffType : uint16_t {
     TIFF_SHORT     = 3,
     TIFF_LONG      = 4,
     TIFF_RATIONAL  = 5,
+    TIFF_UNDEFINED = 7,
     TIFF_SRATIONAL = 10,
 };
 
@@ -399,319 +400,99 @@ static bool parseDngParams(DngParams& p, const nlohmann::json& frameMeta, const 
     return true;
 }
 
-// Build a complete DNG file.
-// If outFile is set, writes directly to file (pixel data written with zero copies).
-// If outBuffer is set, writes to memory buffer.
-// Returns true on success.
-static bool buildDng(const DngParams& p,
-                     const uint8_t* pixelData, size_t pixelSize,
-                     FILE* outFile,
-                     std::vector<uint8_t>* outBuffer)
+// Build the TIFF header (8 bytes) and the IFD + overflow trailer for a DNG frame.
+// The file layout is [8B header][pixel strip][IFD][overflow], so the pixel strip can be
+// written straight from the decompressed buffer between the two parts.
+static bool buildDngParts(const DngParams& p, size_t pixelSize,
+                          uint8_t headerOut[8],
+                          std::vector<uint8_t>& trailerOut)
 {
-    // Build overflow data buffer and IFD entries
+    if (pixelSize > 0xFFFFFFF0u) return false;
+
     std::vector<uint8_t> overflow;
     overflow.reserve(1024);
     std::vector<IFDEntry> entries;
-    entries.reserve(28);
+    entries.reserve(32);
 
-    // Helper: add overflow data, return offset placeholder (fixed up later)
+    // Overflow data must start on a word boundary per the TIFF spec
     auto addOverflow = [&](const void* data, size_t bytes) -> size_t {
+        if (overflow.size() & 1) overflow.push_back(0);
         size_t pos = overflow.size();
         overflow.resize(pos + bytes);
         memcpy(overflow.data() + pos, data, bytes);
         return pos;
     };
-
-    // Helper: add IFD entry with inline value (fits in 4 bytes)
     auto addInline = [&](uint16_t tag, uint16_t type, uint32_t count, uint32_t value) {
         entries.push_back({tag, type, count, value, false, 0});
     };
-
-    // Helper: add IFD entry with overflow data
     auto addOverflowEntry = [&](uint16_t tag, uint16_t type, uint32_t count, const void* data, size_t bytes) {
         size_t pos = addOverflow(data, bytes);
         entries.push_back({tag, type, count, 0, true, pos});
     };
+    auto addMatrix = [&](uint16_t tag, const float* m) {
+        int32_t rats[18];
+        for (int i = 0; i < 9; i++) floatToSRational(m[i], rats[i*2], rats[i*2+1]);
+        addOverflowEntry(tag, TIFF_SRATIONAL, 9, rats, 72);
+    };
 
-    uint32_t stripSize = (uint32_t)pixelSize;
+    const uint32_t stripSize = (uint32_t)pixelSize;
+    const float identity[9] = {1,0,0, 0,1,0, 0,0,1};
 
     // Tags must be in ascending order
-    // 254: NewSubfileType = 0
-    addInline(254, TIFF_LONG, 1, 0);
-    // 256: ImageWidth
-    addInline(256, TIFF_LONG, 1, p.width);
-    // 257: ImageLength
-    addInline(257, TIFF_LONG, 1, p.height);
-    // 258: BitsPerSample = 16
-    addInline(258, TIFF_SHORT, 1, 16);
-    // 259: Compression = 1 (none)
-    addInline(259, TIFF_SHORT, 1, 1);
-    // 262: PhotometricInterpretation = 32803 (CFA)
-    addInline(262, TIFF_SHORT, 1, 32803);
-    // 273: StripOffsets = 8 (right after header)
-    addInline(273, TIFF_LONG, 1, 8);
-    // 277: SamplesPerPixel = 1
-    addInline(277, TIFF_SHORT, 1, 1);
-    // 278: RowsPerStrip = height
-    addInline(278, TIFF_LONG, 1, p.height);
-    // 279: StripByteCounts = pixel data size
-    addInline(279, TIFF_LONG, 1, stripSize);
-    // 284: PlanarConfiguration = 1 (chunky)
-    addInline(284, TIFF_SHORT, 1, 1);
-
-    // 33421: CFARepeatPatternDim = [2, 2] (two SHORTs fit in 4 bytes)
-    {
-        uint32_t v = (uint32_t)2 | ((uint32_t)2 << 16);
-        addInline(33421, TIFF_SHORT, 2, v);
-    }
-    // 33422: CFAPattern = [4 bytes] (fits inline)
-    {
-        uint32_t v;
-        memcpy(&v, p.cfaPattern, 4);
-        addInline(33422, TIFF_BYTE, 4, v);
-    }
-
-    // 50706: DNGVersion = [1,4,0,0]
-    {
-        uint32_t v = 1 | (4 << 8);
-        addInline(50706, TIFF_BYTE, 4, v);
-    }
-    // 50707: DNGBackwardVersion = [1,1,0,0]
-    {
-        uint32_t v = 1 | (1 << 8);
-        addInline(50707, TIFF_BYTE, 4, v);
-    }
-    // 50708: UniqueCameraModel = "MotionCam"
-    {
-        const char model[] = "MotionCam"; // 10 bytes including null
-        addOverflowEntry(50708, TIFF_ASCII, sizeof(model), model, sizeof(model));
-    }
-    // 50711: CFALayout = 1
-    addInline(50711, TIFF_SHORT, 1, 1);
-    // 50713: BlackLevelRepeatDim = [2, 2]
-    {
-        uint32_t v = (uint32_t)2 | ((uint32_t)2 << 16);
-        addInline(50713, TIFF_SHORT, 2, v);
-    }
-    // 50714: BlackLevel (4 shorts = 8 bytes, needs overflow)
+    addInline(254, TIFF_LONG, 1, 0);                 // NewSubfileType
+    addInline(256, TIFF_LONG, 1, p.width);           // ImageWidth
+    addInline(257, TIFF_LONG, 1, p.height);          // ImageLength
+    addInline(258, TIFF_SHORT, 1, 16);               // BitsPerSample
+    addInline(259, TIFF_SHORT, 1, 1);                // Compression: none
+    addInline(262, TIFF_SHORT, 1, 32803);            // PhotometricInterpretation: CFA
+    addInline(273, TIFF_LONG, 1, 8);                 // StripOffsets: right after header
+    addInline(277, TIFF_SHORT, 1, 1);                // SamplesPerPixel
+    addInline(278, TIFF_LONG, 1, p.height);          // RowsPerStrip
+    addInline(279, TIFF_LONG, 1, stripSize);         // StripByteCounts
+    addInline(284, TIFF_SHORT, 1, 1);                // PlanarConfiguration: chunky
+    addInline(33421, TIFF_SHORT, 2, 2u | (2u << 16)); // CFARepeatPatternDim
+    { uint32_t v; memcpy(&v, p.cfaPattern, 4); addInline(33422, TIFF_BYTE, 4, v); } // CFAPattern
+    addInline(50706, TIFF_BYTE, 4, 1u | (4u << 8));  // DNGVersion 1.4
+    addInline(50707, TIFF_BYTE, 4, 1u | (1u << 8));  // DNGBackwardVersion 1.1
+    { const char m[] = "MotionCam"; addOverflowEntry(50708, TIFF_ASCII, sizeof(m), m, sizeof(m)); }
+    addInline(50711, TIFF_SHORT, 1, 1);              // CFALayout
+    addInline(50713, TIFF_SHORT, 2, 2u | (2u << 16)); // BlackLevelRepeatDim
     addOverflowEntry(50714, TIFF_SHORT, 4, p.blackLevel, 8);
-    // 50717: WhiteLevel
     addInline(50717, TIFF_SHORT, 1, p.whiteLevel);
-    // 50721: ColorMatrix1 (9 SRATIONALs = 72 bytes)
-    {
-        int32_t rats[18];
-        for (int i = 0; i < 9; i++) floatToSRational(p.colorMatrix1[i], rats[i*2], rats[i*2+1]);
-        addOverflowEntry(50721, TIFF_SRATIONAL, 9, rats, 72);
-    }
-    // 50722: ColorMatrix2
-    {
-        int32_t rats[18];
-        for (int i = 0; i < 9; i++) floatToSRational(p.colorMatrix2[i], rats[i*2], rats[i*2+1]);
-        addOverflowEntry(50722, TIFF_SRATIONAL, 9, rats, 72);
-    }
-    // 50723: CameraCalibration1 (identity 3x3)
-    {
-        int32_t rats[18];
-        float identity[9] = {1,0,0, 0,1,0, 0,0,1};
-        for (int i = 0; i < 9; i++) floatToSRational(identity[i], rats[i*2], rats[i*2+1]);
-        addOverflowEntry(50723, TIFF_SRATIONAL, 9, rats, 72);
-    }
-    // 50724: CameraCalibration2 (identity 3x3)
-    {
-        int32_t rats[18];
-        float identity[9] = {1,0,0, 0,1,0, 0,0,1};
-        for (int i = 0; i < 9; i++) floatToSRational(identity[i], rats[i*2], rats[i*2+1]);
-        addOverflowEntry(50724, TIFF_SRATIONAL, 9, rats, 72);
-    }
-    // 50728: AsShotNeutral (3 RATIONALs = 24 bytes)
+    addMatrix(50721, p.colorMatrix1);
+    addMatrix(50722, p.colorMatrix2);
+    addMatrix(50723, identity);                      // CameraCalibration1
+    addMatrix(50724, identity);                      // CameraCalibration2
     {
         uint32_t rats[6];
         for (int i = 0; i < 3; i++) floatToRational(p.asShotNeutral[i], rats[i*2], rats[i*2+1]);
         addOverflowEntry(50728, TIFF_RATIONAL, 3, rats, 24);
     }
-    // 50778: CalibrationIlluminant1 = 21 (D65)
-    addInline(50778, TIFF_SHORT, 1, 21);
-    // 50779: CalibrationIlluminant2 = 17 (Standard light A)
-    addInline(50779, TIFF_SHORT, 1, 17);
-    // 50829: ActiveArea [top, left, bottom, right] = [0, 0, height, width]
+    addInline(50778, TIFF_SHORT, 1, 21);             // CalibrationIlluminant1: D65
+    addInline(50779, TIFF_SHORT, 1, 17);             // CalibrationIlluminant2: Standard light A
+    { uint32_t aa[4] = { 0, 0, p.height, p.width }; addOverflowEntry(50829, TIFF_LONG, 4, aa, 16); }
+    addMatrix(50964, p.forwardMatrix1);
+    addMatrix(50965, p.forwardMatrix2);
     {
-        uint32_t aa[4] = { 0, 0, p.height, p.width };
-        addOverflowEntry(50829, TIFF_LONG, 4, aa, 16);
-    }
-    // 50964: ForwardMatrix1 (D50-normalized)
-    {
-        int32_t rats[18];
-        for (int i = 0; i < 9; i++) floatToSRational(p.forwardMatrix1[i], rats[i*2], rats[i*2+1]);
-        addOverflowEntry(50964, TIFF_SRATIONAL, 9, rats, 72);
-    }
-    // 50965: ForwardMatrix2 (D50-normalized)
-    {
-        int32_t rats[18];
-        for (int i = 0; i < 9; i++) floatToSRational(p.forwardMatrix2[i], rats[i*2], rats[i*2+1]);
-        addOverflowEntry(50965, TIFF_SRATIONAL, 9, rats, 72);
-    }
-    // 51009: OpcodeList2 (lens shading / vignette correction GainMap)
-    {
+        // OpcodeList2: lens shading (vignette) correction
         auto opcodeData = buildGainMapOpcode(p);
-        if (!opcodeData.empty()) {
-            addOverflowEntry(51009, TIFF_BYTE, (uint32_t)opcodeData.size(), opcodeData.data(), opcodeData.size());
-        }
+        if (!opcodeData.empty())
+            addOverflowEntry(51009, TIFF_UNDEFINED, (uint32_t)opcodeData.size(), opcodeData.data(), opcodeData.size());
     }
 
-    // Compute layout offsets
-    // File layout: [8B header][pixelStrip][IFD][overflow]
-    uint32_t ifdOffset = 8 + stripSize;
-    uint16_t numEntries = (uint16_t)entries.size();
-    uint32_t ifdSize = 2 + numEntries * 12 + 4; // count + entries + next_ifd(0)
-    uint32_t overflowBase = ifdOffset + ifdSize;
-
-    // Fix up overflow offsets to be absolute file offsets
-    for (auto& e : entries) {
-        if (e.isOverflow) {
-            e.valueOrOffset = (uint32_t)(overflowBase + e.overflowPos);
-        }
-    }
-
-    // Build IFD block
-    std::vector<uint8_t> ifdBlock(ifdSize);
-    uint8_t* wp = ifdBlock.data();
-    memcpy(wp, &numEntries, 2); wp += 2;
-    for (auto& e : entries) {
-        memcpy(wp, &e.tag, 2); wp += 2;
-        memcpy(wp, &e.type, 2); wp += 2;
-        memcpy(wp, &e.count, 4); wp += 4;
-        memcpy(wp, &e.valueOrOffset, 4); wp += 4;
-    }
-    uint32_t nextIfd = 0;
-    memcpy(wp, &nextIfd, 4);
-
-    if (outFile) {
-        // Write TIFF header
-        uint8_t header[8];
-        header[0] = 'I'; header[1] = 'I'; // little-endian
-        uint16_t magic = 42;
-        memcpy(header + 2, &magic, 2);
-        memcpy(header + 4, &ifdOffset, 4);
-        if (fwrite(header, 1, 8, outFile) != 8) return false;
-
-        // Write pixel strip directly from decompressed buffer (ZERO COPY)
-        if (fwrite(pixelData, 1, pixelSize, outFile) != pixelSize) return false;
-
-        // Write IFD
-        if (fwrite(ifdBlock.data(), 1, ifdBlock.size(), outFile) != ifdBlock.size()) return false;
-
-        // Write overflow data
-        if (!overflow.empty()) {
-            if (fwrite(overflow.data(), 1, overflow.size(), outFile) != overflow.size()) return false;
-        }
-
-        return true;
-    }
-
-    if (outBuffer) {
-        size_t totalSize = 8 + pixelSize + ifdBlock.size() + overflow.size();
-        outBuffer->resize(totalSize);
-        uint8_t* dst = outBuffer->data();
-
-        // Header
-        dst[0] = 'I'; dst[1] = 'I';
-        uint16_t magic = 42;
-        memcpy(dst + 2, &magic, 2);
-        memcpy(dst + 4, &ifdOffset, 4);
-        dst += 8;
-
-        // Pixel data
-        memcpy(dst, pixelData, pixelSize);
-        dst += pixelSize;
-
-        // IFD
-        memcpy(dst, ifdBlock.data(), ifdBlock.size());
-        dst += ifdBlock.size();
-
-        // Overflow
-        if (!overflow.empty()) {
-            memcpy(dst, overflow.data(), overflow.size());
-        }
-
-        return true;
-    }
-
-    return false;
-}
-
-// Build TIFF header (8 bytes) and IFD+overflow trailer for a DNG frame.
-// The pixel strip goes between them. This avoids copying the 24MB pixel data.
-static bool buildDngParts(const DngParams& params, size_t pixelSize,
-                          uint8_t headerOut[8],
-                          std::vector<uint8_t>& trailerOut)
-{
-    // We need the IFD entries and overflow, but NOT the pixel data.
-    // Reuse buildDng with a dummy pixel pointer — it only copies pixels in the buffer path.
-    // Instead, build the IFD and overflow manually using the same logic as buildDng.
-
-    std::vector<uint8_t> overflow;
-    overflow.reserve(1024);
-    std::vector<IFDEntry> entries;
-    entries.reserve(28);
-
-    auto addOverflow = [&](const void* data, size_t bytes) -> size_t {
-        size_t pos = overflow.size();
-        overflow.resize(pos + bytes);
-        memcpy(overflow.data() + pos, data, bytes);
-        return pos;
-    };
-    auto addInline = [&](uint16_t tag, uint16_t type, uint32_t count, uint32_t value) {
-        entries.push_back({tag, type, count, value, false, 0});
-    };
-    auto addOverflowEntry = [&](uint16_t tag, uint16_t type, uint32_t count, const void* data, size_t bytes) {
-        size_t pos = addOverflow(data, bytes);
-        entries.push_back({tag, type, count, 0, true, pos});
-    };
-
-    uint32_t stripSize = (uint32_t)pixelSize;
-
-    // Same tag list as buildDng (must be ascending order)
-    addInline(254, TIFF_LONG, 1, 0);
-    addInline(256, TIFF_LONG, 1, params.width);
-    addInline(257, TIFF_LONG, 1, params.height);
-    addInline(258, TIFF_SHORT, 1, 16);
-    addInline(259, TIFF_SHORT, 1, 1);
-    addInline(262, TIFF_SHORT, 1, 32803);
-    addInline(273, TIFF_LONG, 1, 8); // strip offset = right after header
-    addInline(277, TIFF_SHORT, 1, 1);
-    addInline(278, TIFF_LONG, 1, params.height);
-    addInline(279, TIFF_LONG, 1, stripSize);
-    addInline(284, TIFF_SHORT, 1, 1);
-    { uint32_t v = 2u | (2u << 16); addInline(33421, TIFF_SHORT, 2, v); }
-    { uint32_t v; memcpy(&v, params.cfaPattern, 4); addInline(33422, TIFF_BYTE, 4, v); }
-    { uint32_t v = 1 | (4 << 8); addInline(50706, TIFF_BYTE, 4, v); }
-    { uint32_t v = 1 | (1 << 8); addInline(50707, TIFF_BYTE, 4, v); }
-    { const char m[] = "MotionCam"; addOverflowEntry(50708, TIFF_ASCII, sizeof(m), m, sizeof(m)); }
-    addInline(50711, TIFF_SHORT, 1, 1);
-    { uint32_t v = 2u | (2u << 16); addInline(50713, TIFF_SHORT, 2, v); }
-    addOverflowEntry(50714, TIFF_SHORT, 4, params.blackLevel, 8);
-    addInline(50717, TIFF_SHORT, 1, params.whiteLevel);
-    { int32_t r[18]; for (int i=0;i<9;i++) floatToSRational(params.colorMatrix1[i],r[i*2],r[i*2+1]); addOverflowEntry(50721, TIFF_SRATIONAL, 9, r, 72); }
-    { int32_t r[18]; for (int i=0;i<9;i++) floatToSRational(params.colorMatrix2[i],r[i*2],r[i*2+1]); addOverflowEntry(50723, TIFF_SRATIONAL, 9, r, 72); }
-    { uint32_t r[6]; for (int i=0;i<3;i++) floatToRational(params.asShotNeutral[i],r[i*2],r[i*2+1]); addOverflowEntry(50728, TIFF_RATIONAL, 3, r, 24); }
-    addInline(50778, TIFF_SHORT, 1, 21);
-    addInline(50779, TIFF_SHORT, 1, 17);
-    { uint32_t aa[4]={0,0,params.height,params.width}; addOverflowEntry(50829, TIFF_LONG, 4, aa, 16); }
-    { int32_t r[18]; for (int i=0;i<9;i++) floatToSRational(params.forwardMatrix1[i],r[i*2],r[i*2+1]); addOverflowEntry(50964, TIFF_SRATIONAL, 9, r, 72); }
-    { int32_t r[18]; for (int i=0;i<9;i++) floatToSRational(params.forwardMatrix2[i],r[i*2],r[i*2+1]); addOverflowEntry(50965, TIFF_SRATIONAL, 9, r, 72); }
-
-    uint32_t ifdOffset = 8 + stripSize;
-    uint16_t numEntries = (uint16_t)entries.size();
-    uint32_t ifdSize = 2 + numEntries * 12 + 4;
-    uint32_t overflowBase = ifdOffset + ifdSize;
+    // The IFD must start on a word boundary too
+    const uint32_t ifdPad = stripSize & 1;
+    const uint32_t ifdOffset = 8 + stripSize + ifdPad;
+    const uint16_t numEntries = (uint16_t)entries.size();
+    const uint32_t ifdSize = 2 + numEntries * 12 + 4;
+    const uint32_t overflowBase = ifdOffset + ifdSize;
 
     for (auto& e : entries) {
         if (e.isOverflow) e.valueOrOffset = (uint32_t)(overflowBase + e.overflowPos);
     }
 
-    // Build trailer: IFD + overflow
-    trailerOut.resize(ifdSize + overflow.size());
-    uint8_t* wp = trailerOut.data();
+    trailerOut.assign(ifdPad + ifdSize + overflow.size(), 0);
+    uint8_t* wp = trailerOut.data() + ifdPad;
     memcpy(wp, &numEntries, 2); wp += 2;
     for (auto& e : entries) {
         memcpy(wp, &e.tag, 2); wp += 2;
@@ -723,13 +504,39 @@ static bool buildDngParts(const DngParams& params, size_t pixelSize,
     memcpy(wp, &nextIfd, 4); wp += 4;
     if (!overflow.empty()) memcpy(wp, overflow.data(), overflow.size());
 
-    // Build header
-    headerOut[0] = 'I'; headerOut[1] = 'I';
+    headerOut[0] = 'I'; headerOut[1] = 'I'; // little-endian
     uint16_t magic = 42;
     memcpy(headerOut + 2, &magic, 2);
     memcpy(headerOut + 4, &ifdOffset, 4);
-
     return true;
+}
+
+// Build a complete DNG file, either written to outFile or into outBuffer.
+static bool buildDng(const DngParams& p,
+                     const uint8_t* pixelData, size_t pixelSize,
+                     FILE* outFile,
+                     std::vector<uint8_t>* outBuffer)
+{
+    uint8_t header[8];
+    std::vector<uint8_t> trailer;
+    if (!buildDngParts(p, pixelSize, header, trailer)) return false;
+
+    if (outFile) {
+        return fwrite(header, 1, 8, outFile) == 8 &&
+               fwrite(pixelData, 1, pixelSize, outFile) == pixelSize &&
+               fwrite(trailer.data(), 1, trailer.size(), outFile) == trailer.size();
+    }
+
+    if (outBuffer) {
+        outBuffer->resize(8 + pixelSize + trailer.size());
+        uint8_t* dst = outBuffer->data();
+        memcpy(dst, header, 8);
+        memcpy(dst + 8, pixelData, pixelSize);
+        memcpy(dst + 8 + pixelSize, trailer.data(), trailer.size());
+        return true;
+    }
+
+    return false;
 }
 
 // Write DNG using memory-mapped I/O for maximum throughput.

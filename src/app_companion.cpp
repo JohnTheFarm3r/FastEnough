@@ -253,96 +253,70 @@ void App::pairCompanionDevice(const std::string& serial) {
 
 float App::renderCompanionSection(FilePanel& panel, ImVec2 origin, float width, float y,
                                   const std::function<void(const DeviceInfo&)>& openDevice) {
+    (void)panel;
     ui::PanelStyle theme(m_resolvedLightTheme);
-    const float s = theme.s;
-    const float padding = 18 * s;
-    const float innerWidth = std::max(1.0f, width - 2 * padding);
-    const bool wideHeader = innerWidth >= 900 * s;
-    const float header = (wideHeader ? 76 : 122) * s;
-    const float rowHeight = 56 * s;
-    const float rowGap = 8 * s;
-
+    const float s = ui::scale();
+    const float h = ui::controlHeight();
+    const float rowH = std::round(std::max(52 * s, ImGui::GetFontSize() * 2 + 18 * s));
     auto devices = companion::devices();
-    const int deviceRows = std::max(1, (int)devices.size());
-    const float height = header + deviceRows * (rowHeight + rowGap) + padding;
-    theme.card(ImVec2(origin.x, y), ImVec2(width, height), ui::rgb(167, 139, 250));
-    theme.heading(ImVec2(origin.x + padding, y + padding), wideHeader ? innerWidth - 430 * s : innerWidth,
-        ui::Icon::Link, "Companion app", "Connect without USB debugging over WiFi or USB tethering", ui::rgb(167, 139, 250));
-
-    // Manual address for networks that block discovery.
-    const float controlsWidth = wideHeader ? 420 * s : innerWidth;
-    const float controlsX = origin.x + width - padding - controlsWidth;
-    const float controlsY = y + (wideHeader ? 20 : 72) * s;
-    theme.search("##CompanionAddress", "Phone IP address", m_companionAddress, sizeof(m_companionAddress),
-        ImVec2(controlsX, controlsY), controlsWidth - 112 * s);
-    ui::tooltip("Add a phone by its WiFi address if it does not appear automatically");
-    if (theme.button("##AddCompanionAddress", "Add", ui::Icon::Plus,
-        ImVec2(controlsX + controlsWidth - 100 * s, controlsY), ImVec2(100 * s, 36 * s), theme.blue)) {
-        std::string address = m_companionAddress;
-        address.erase(0, address.find_first_not_of(" \t"));
-        address.erase(address.find_last_not_of(" \t") + 1);
-        if (!address.empty()) {
-            companion::addAddress(address);
-            m_connectionFeedback = "Looking for the companion app at " + address + "...";
-            m_companionAddress[0] = '\0';
-        }
-    }
-
-    float rowY = y + header;
+    const int rows = std::max(1, (int)devices.size());
+    const float headerH = 56 * s;
+    const float height = headerH + rows * rowH + 8 * s;
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    theme.card(ImVec2(origin.x, y), ImVec2(width, height), theme.blue);
+    ImFont* bold = ui::semiboldFont ? ui::semiboldFont : ImGui::GetFont();
+    draw->AddText(bold, ImGui::GetFontSize(), ImVec2(origin.x + 16 * s, std::round(y + (headerH - ImGui::GetTextLineHeight()) * 0.5f)),
+        theme.color(theme.text), "Companion app");
+    float ry = y + headerH;
+    draw->AddLine(ImVec2(origin.x, ry), ImVec2(origin.x + width, ry), theme.color(theme.border));
+    const float x0 = origin.x + 16 * s, x1 = origin.x + width - 16 * s;
     if (devices.empty()) {
-        theme.label(ImVec2(origin.x + padding + 12 * s, rowY + 6 * s), "No phones with the companion app yet",
-            innerWidth - 24 * s, theme.text, 14, true);
-        theme.label(ImVec2(origin.x + padding + 12 * s, rowY + 30 * s),
-            "Install Fast Enough Companion on the phone and keep it on the same WiFi, or turn on USB tethering.",
-            innerWidth - 24 * s, theme.muted, 13);
-        rowY += rowHeight + rowGap;
+        draw->AddText(ImVec2(x0 + 44 * s, std::round(ry + (rowH - ImGui::GetTextLineHeight()) * 0.5f)), theme.color(theme.muted), "No companion phones found");
     }
     std::string forgetId;
-    for (const auto& device : devices) {
+    for (int i = 0; i < (int)devices.size(); ++i) {
+        const auto& device = devices[i];
         ImGui::PushID(device.id.c_str());
-        ImVec2 p(origin.x + padding, rowY);
-        theme.box(p, ImVec2(innerWidth, rowHeight), theme.raised, theme.surface, theme.border, 9);
-        theme.tile(ui::Icon::Phone, ImVec2(p.x + 12 * s, p.y + (rowHeight - 40 * theme.s) * 0.5f), 40, ui::rgb(167, 139, 250));
+        const float top = ry + i * rowH, cy = top + rowH * 0.5f;
+        if (i > 0) draw->AddLine(ImVec2(x0, top), ImVec2(x1, top), theme.color(theme.border));
+        theme.tile(ui::Icon::Phone, ImVec2(x0, std::round(cy - 16 * s)), 32 * s / theme.s, theme.blue);
         const bool linked = !companion::linkedAdb(device.id).empty();
-        const float switchWidth = linked ? 112 * s : 0.0f;
-        const float actionsWidth = 236 * s + (linked ? switchWidth + 10 * s : 0.0f);
-        const float textWidth = innerWidth - 76 * s - actionsWidth;
-        theme.label(ImVec2(p.x + 64 * s, p.y + 9 * s), device.name.empty() ? "Android phone" : device.name,
-            textWidth, theme.text, 14, true);
+        const float switchW = linked ? 112 * s : 0.0f;
+        const float forgetW = device.saved ? ImGui::CalcTextSize("Forget").x + 28 * s : 0.0f;
+        const float openW = std::max(96 * s, ImGui::CalcTextSize("Connecting").x + 28 * s);
+        float bx = x1 - forgetW - (device.saved ? 6 * s : 0) - openW - (linked ? switchW + 6 * s : 0);
+        const float textW = bx - 16 * s - (x0 + 44 * s);
+        const float line = ImGui::GetTextLineHeight();
+        ui::drawTextClipped(ImVec2(x0 + 44 * s, std::round(cy - line - 1 * s)), device.name.empty() ? "Android phone" : device.name, textW, theme.color(theme.text));
         const bool attention = device.online && (!device.paired || !device.storageGranted);
-        theme.label(ImVec2(p.x + 64 * s, p.y + 31 * s), companionStatus(device), textWidth,
-            attention ? theme.gold : device.online ? theme.green : theme.muted, 12);
-
-        float buttonX = p.x + innerWidth - actionsWidth;
+        ui::drawTextClipped(ImVec2(x0 + 44 * s, std::round(cy + 1 * s)), companionStatus(device), textW,
+            theme.color(attention ? theme.gold : device.online ? theme.green : theme.muted));
         if (linked) {
-            renderConnectionModeSwitch(device.id, ImVec2(buttonX, p.y + 10 * s), ImVec2(switchWidth, 36 * s));
-            buttonX += switchWidth + 10 * s;
+            renderConnectionModeSwitch(device.id, ImVec2(bx, std::round(cy - h * 0.5f)), ImVec2(switchW, h));
+            bx += switchW + 6 * s;
         }
         const bool pending = m_connectionPendingSerial == device.serial;
         ImGui::BeginDisabled(!device.online || pending);
+        ImGui::SetCursorScreenPos(ImVec2(bx, std::round(cy - h * 0.5f)));
         if (!device.paired) {
-            if (theme.button("##PairCompanion", pending ? "Waiting..." : "Pair", ui::Icon::Link,
-                ImVec2(buttonX, p.y + 10 * s), ImVec2(118 * s, 36 * s), ui::rgb(255, 255, 255), 1))
+            if (ui::button(pending ? "Waiting##PairCompanion" : "Pair##PairCompanion", ui::Icon::None, ui::Appearance::Primary, ImVec2(openW, h),
+                    "Asks the phone to allow this computer"))
                 openDevice(DeviceInfo{device.serial, device.name, "unpaired"});
-            ui::tooltip("Asks the phone to allow this computer");
-        } else {
-            if (theme.button("##OpenCompanion", pending ? "Connecting" : "Open", ui::Icon::Folder,
-                ImVec2(buttonX, p.y + 10 * s), ImVec2(118 * s, 36 * s), ui::rgb(91, 222, 255), 4))
-                openDevice(DeviceInfo{device.serial, device.name, "device"});
+        } else if (ui::button(pending ? "Connecting##OpenCompanion" : "Open##OpenCompanion", ui::Icon::None, ui::Appearance::Secondary, ImVec2(openW, h))) {
+            openDevice(DeviceInfo{device.serial, device.name, "device"});
         }
         ImGui::EndDisabled();
-        if (device.saved && theme.button("##ForgetCompanion", "Forget", ui::Icon::Trash,
-            ImVec2(buttonX + 126 * s, p.y + 10 * s), ImVec2(104 * s, 36 * s), ui::rgb(255, 143, 151), 3))
-            forgetId = device.id;
-        ui::tooltip("Removes this phone. You will need to pair it again.");
+        if (device.saved) {
+            ImGui::SetCursorScreenPos(ImVec2(bx + openW + 6 * s, std::round(cy - h * 0.5f)));
+            if (ui::button("Forget##ForgetCompanion", ui::Icon::None, ui::Appearance::Secondary, ImVec2(forgetW, h), "Pair again to reconnect"))
+                forgetId = device.id;
+        }
         ImGui::PopID();
-        rowY += rowHeight + rowGap;
     }
     if (!forgetId.empty()) {
         companion::forget(forgetId);
-        m_connectionFeedback = "Removed the companion phone. Remove this computer in the phone app as well.";
+        m_connectionFeedback = "Removed. Also remove this computer in the phone app.";
     }
-
-    (void)panel;
-    return y + height + 18 * s;
+    return y + height + 16 * s;
 }
+

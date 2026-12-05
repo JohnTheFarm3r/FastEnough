@@ -166,6 +166,8 @@
     <ClCompile Include="src\main.cpp" />
     <ClCompile Include="src\app.cpp" />
     <ClCompile Include="src\app_workspace.cpp" />
+    <ClCompile Include="src\app_shell.cpp" />
+    <ClCompile Include="src\app_settings.cpp" />
     <ClCompile Include="src\app_connections.cpp" />
     <ClCompile Include="src\app_companion.cpp" />
     <ClCompile Include="src\app_pairing.cpp" />

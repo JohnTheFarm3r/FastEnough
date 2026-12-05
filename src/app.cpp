@@ -359,7 +359,7 @@ static std::string formatBackupCreated(const std::string& created) {
     return created;
 }
 
-static std::vector<DetectedNic> enumerateNics() {
+std::vector<DetectedNic> enumerateNics() {
     std::vector<DetectedNic> result;
     ULONG bufLen = 16384;
     std::vector<BYTE> buf(bufLen);
@@ -1031,31 +1031,41 @@ void App::performAndroidDragOut(FilePanel* src) {
     worker.detach();
 }
 
-static bool probeTcpEndpoint(const std::string& ip, int port) {
+enum class TcpProbeResult { Open, Refused, NoResponse };
+
+// Refused means the phone answered but nothing listens on the port. NoResponse means
+// the PC cannot reach the phone at all (wrong network, router isolation, VPN, asleep).
+static TcpProbeResult probeTcpEndpointState(const std::string& ip, int port, int timeoutMs) {
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons((u_short)port);
-    if (inet_pton(AF_INET, ip.c_str(), &address.sin_addr) != 1) return false;
+    if (inet_pton(AF_INET, ip.c_str(), &address.sin_addr) != 1) return TcpProbeResult::NoResponse;
     SOCKET probe = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (probe == INVALID_SOCKET) return false;
+    if (probe == INVALID_SOCKET) return TcpProbeResult::NoResponse;
+    TcpProbeResult state = TcpProbeResult::NoResponse;
     unsigned long nonblocking = 1;
-    bool connected = false;
     if (ioctlsocket(probe, FIONBIO, &nonblocking) == 0) {
         int result = connect(probe, (sockaddr*)&address, sizeof(address));
-        if (result == 0) connected = true;
+        if (result == 0) state = TcpProbeResult::Open;
         else if (WSAGetLastError() == WSAEWOULDBLOCK) {
             fd_set writable, failed;
             FD_ZERO(&writable); FD_SET(probe, &writable);
             FD_ZERO(&failed); FD_SET(probe, &failed);
-            timeval timeout{1, 0};
+            timeval timeout{timeoutMs / 1000, (timeoutMs % 1000) * 1000};
             int error = 0, size = sizeof(error);
-            connected = select(0, nullptr, &writable, &failed, &timeout) > 0 &&
-                FD_ISSET(probe, &writable) &&
-                getsockopt(probe, SOL_SOCKET, SO_ERROR, (char*)&error, &size) == 0 && error == 0;
+            if (select(0, nullptr, &writable, &failed, &timeout) > 0 &&
+                getsockopt(probe, SOL_SOCKET, SO_ERROR, (char*)&error, &size) == 0) {
+                if (FD_ISSET(probe, &writable) && error == 0) state = TcpProbeResult::Open;
+                else if (error == WSAECONNREFUSED) state = TcpProbeResult::Refused;
+            }
         }
     }
     closesocket(probe);
-    return connected;
+    return state;
+}
+
+static bool probeTcpEndpoint(const std::string& ip, int port) {
+    return probeTcpEndpointState(ip, port, 1000) == TcpProbeResult::Open;
 }
 
 static bool isWifiSerial(const std::string& serial) {
@@ -1901,13 +1911,13 @@ void App::setupStyle() {
     if (g_mainHwnd) DwmSetWindowAttribute(g_mainHwnd, 20, &darkTitle, sizeof(darkTitle));
     if (m_resolvedLightTheme) ImGui::StyleColorsLight(); else ImGui::StyleColorsDark();
     ImGuiStyle& style = ImGui::GetStyle();
-    style.WindowRounding = 10;
-    style.ChildRounding = 10;
-    style.FrameRounding = 7;
-    style.PopupRounding = 10;
+    style.WindowRounding = 8;
+    style.ChildRounding = 8;
+    style.FrameRounding = 6;
+    style.PopupRounding = 8;
     style.GrabRounding = 6;
     style.ScrollbarRounding = 9;
-    style.TabRounding = 7;
+    style.TabRounding = 6;
     style.WindowBorderSize = style.ChildBorderSize = style.PopupBorderSize = 1;
     style.FrameBorderSize = 1;
     style.WindowPadding = ImVec2(12, 12);
@@ -1927,19 +1937,19 @@ void App::setupStyle() {
     };
     bool light = m_resolvedLightTheme;
     ImVec4 accent = m_theme.gradientPrimary;
-    ImVec4 canvas = light ? color(238,242,249) : color(6,10,17);
-    ImVec4 surface = light ? color(255,255,255) : color(12,18,29);
-    ImVec4 raised = light ? color(233,239,248) : color(20,30,46);
-    ImVec4 hover = light ? color(221,231,245) : color(28,42,63);
-    ImVec4 selected = light ? color(207,226,252) : color(29,55,92);
-    ImVec4 border = light ? color(200,212,229) : color(32,46,67);
-    ImVec4 inset = light ? color(246,248,252) : color(8,13,22);
+    ImVec4 canvas = light ? color(243,245,248) : color(15,18,24);
+    ImVec4 surface = light ? color(255,255,255) : color(19,24,32);
+    ImVec4 raised = light ? color(246,247,249) : color(26,32,41);
+    ImVec4 hover = light ? color(234,238,243) : color(34,42,53);
+    ImVec4 selected = light ? blend(color(255,255,255), accent, 0.16f) : blend(color(19,24,32), accent, 0.22f);
+    ImVec4 border = light ? color(218,223,230) : color(37,45,57);
+    ImVec4 inset = light ? color(250,251,252) : color(15,19,24);
     auto* c = style.Colors;
-    c[ImGuiCol_Text] = light ? color(26,38,58) : color(234,239,247);
-    c[ImGuiCol_TextDisabled] = light ? color(84,101,126) : color(141,160,188);
+    c[ImGuiCol_Text] = light ? color(24,30,40) : color(230,234,240);
+    c[ImGuiCol_TextDisabled] = light ? color(88,98,112) : color(154,164,178);
     c[ImGuiCol_WindowBg] = canvas;
     c[ImGuiCol_ChildBg] = surface;
-    c[ImGuiCol_PopupBg] = light ? surface : color(16,24,38);
+    c[ImGuiCol_PopupBg] = light ? surface : color(26,32,41);
     c[ImGuiCol_Border] = border;
     c[ImGuiCol_BorderShadow] = color(0,0,0,0);
     c[ImGuiCol_FrameBg] = inset;
@@ -1961,17 +1971,17 @@ void App::setupStyle() {
     c[ImGuiCol_ResizeGrip] = color(0,0,0,0);
     c[ImGuiCol_ResizeGripHovered] = blend(border, accent, 0.5f);
     c[ImGuiCol_ResizeGripActive] = accent;
-    c[ImGuiCol_TableHeaderBg] = light ? color(236,241,249) : color(17,26,40);
+    c[ImGuiCol_TableHeaderBg] = surface;
     c[ImGuiCol_TableBorderStrong] = border;
     c[ImGuiCol_TableBorderLight] = color(0,0,0,0);
     c[ImGuiCol_TableRowBg] = color(0,0,0,0);
-    c[ImGuiCol_TableRowBgAlt] = light ? color(233,239,248,0.45f) : color(22,33,50,0.32f);
+    c[ImGuiCol_TableRowBgAlt] = light ? color(0,0,0,0.018f) : color(255,255,255,0.012f);
     c[ImGuiCol_CheckMark] = accent;
     c[ImGuiCol_SliderGrab] = accent;
     c[ImGuiCol_SliderGrabActive] = blend(accent, color(255,255,255), 0.2f);
     c[ImGuiCol_ScrollbarBg] = color(0,0,0,0);
-    c[ImGuiCol_ScrollbarGrab] = light ? color(190,203,222) : color(43,59,83);
-    c[ImGuiCol_ScrollbarGrabHovered] = light ? color(160,176,200) : color(63,84,114);
+    c[ImGuiCol_ScrollbarGrab] = light ? color(200,206,214) : color(47,56,70);
+    c[ImGuiCol_ScrollbarGrabHovered] = light ? color(170,178,190) : color(66,77,94);
     c[ImGuiCol_ScrollbarGrabActive] = accent;
     c[ImGuiCol_Tab] = raised;
     c[ImGuiCol_TabSelected] = selected;
@@ -2019,12 +2029,14 @@ void App::render() {
         m_isDragging = false;
 
     // Global keyboard shortcuts
-    bool anyModalOpen = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) || m_workspaceDrawer != 0 || m_showBackupManager || m_showAppsWorkspace || m_showConnectionsWorkspace;
+    bool anyModalOpen = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) || m_workspaceDrawer != 0 || m_showBackupManager || m_showAppsWorkspace || m_showConnectionsWorkspace || m_showSettingsWorkspace;
     ImGuiContext* imguiContext = ImGui::GetCurrentContext();
     bool textInputActive = imguiContext && imguiContext->ActiveId != 0 &&
         imguiContext->InputTextState.ID == imguiContext->ActiveId;
 
     if (ImGui::IsKeyPressed(ImGuiKey_F12)) m_showDebugWindow = !m_showDebugWindow;
+    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_K, false) && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId))
+        m_showCommandPalette = true;
     if (ImGui::IsKeyPressed(ImGuiKey_F5) && !anyModalOpen) {
         m_leftPanel.needsRefresh = true;
         m_rightPanel.needsRefresh = true;
@@ -2274,28 +2286,27 @@ void App::render() {
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0,0));
     ImGui::Begin("##MainWindow", nullptr, mainFlags);
     ImGui::PopStyleVar(4);
-    {
-        ImDrawList* background = ImGui::GetWindowDrawList();
-        const ImVec2 a = ImGui::GetWindowPos();
-        const ImVec2 b(a.x + ImGui::GetWindowWidth(), a.y + ImGui::GetWindowHeight());
-        const float w = b.x - a.x, h = b.y - a.y;
-        ImVec4 primaryGlow = m_theme.gradientPrimary; primaryGlow.w = m_resolvedLightTheme ? 0.07f : 0.09f;
-        ImVec4 secondaryGlow = m_theme.gradientSecondary; secondaryGlow.w = m_resolvedLightTheme ? 0.06f : 0.10f;
-        const ImU32 clear = ImGui::GetColorU32(ImVec4(primaryGlow.x, primaryGlow.y, primaryGlow.z, 0));
-        const ImU32 clearSecondary = ImGui::GetColorU32(ImVec4(secondaryGlow.x, secondaryGlow.y, secondaryGlow.z, 0));
-        background->AddRectFilledMultiColor(a, ImVec2(a.x + w * 0.6f, a.y + h * 0.5f),
-            ImGui::GetColorU32(primaryGlow), clear, clear, clear);
-        background->AddRectFilledMultiColor(ImVec2(a.x + w * 0.4f, a.y + h * 0.45f), b,
-            clearSecondary, clearSecondary, ImGui::GetColorU32(secondaryGlow), clearSecondary);
-    }
+    const float railWidth = std::round(76 * s);
+    renderNavRail(railWidth, vp->WorkSize.y);
+    ImGui::SetCursorPos(ImVec2(railWidth, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0,0));
+    ImGui::BeginChild("##Shell", ImVec2(vp->WorkSize.x - railWidth, vp->WorkSize.y), ImGuiChildFlags_None,
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoBackground);
+    ImGui::PopStyleVar();
     renderWorkspaceHeader();
     const float headerHeight = ui::controlHeight()+16*s;
     ImGui::SetCursorPosY(headerHeight);
-    if (!m_showBackupManager && !m_showAppsWorkspace && !m_showConnectionsWorkspace) {
+    if (m_showSettingsWorkspace && (m_showBackupManager || m_showAppsWorkspace || m_showConnectionsWorkspace)) m_showSettingsWorkspace = false;
+    if (m_workspaceDrawer == 3) { m_workspaceDrawer = 0; switchWorkspace(Workspace::Settings); }
+    const bool pageWorkspace = m_showBackupManager || m_showAppsWorkspace || m_showConnectionsWorkspace || m_showSettingsWorkspace;
+    if (!pageWorkspace) {
         renderWorkspaceToolbar();
         ImGui::SetCursorPosY(headerHeight+ui::controlHeight()+12*s);
         if (m_compareEnabled) {
-            ImGui::BeginChild("##CompareControls", ImVec2(0, 72*s));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14*s, 6*s));
+            ImGui::BeginChild("##CompareControls", ImVec2(0, ui::controlHeight()+12*s), ImGuiChildFlags_AlwaysUseWindowPadding,
+                ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoBackground);
+            ImGui::PopStyleVar();
             renderCompareToolbar();
             ImGui::EndChild();
         }
@@ -2306,19 +2317,24 @@ void App::render() {
     float bodyHeight = std::max(120*s, vp->WorkSize.y-bodyY-dockHeight-statusHeight-8*s);
     ImGui::SetCursorPosY(bodyY);
     ImGui::SetCursorPosX(14*s);
-    if (m_showBackupManager || m_showAppsWorkspace || m_showConnectionsWorkspace) {
-        if (m_showConnectionsWorkspace) ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(0,0));
-        ImGui::BeginChild("##WorkspacePage",ImVec2(-14*s,bodyHeight),
+    const bool inspectorOpen = m_workspaceDrawer != 0 && !m_showSettingsWorkspace;
+    const float inspectorWidth = inspectorOpen ? std::round(std::min(340*s, ImGui::GetContentRegionAvail().x*0.4f)) : 0.0f;
+    const float inspectorSpace = inspectorOpen ? inspectorWidth + 12*s : 0.0f;
+    if (pageWorkspace) {
+        const bool flush = m_showConnectionsWorkspace || m_showSettingsWorkspace;
+        if (flush) ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(0,0));
+        ImGui::BeginChild("##WorkspacePage",ImVec2(-14*s-inspectorSpace,bodyHeight),
             m_showConnectionsWorkspace ? ImGuiChildFlags_None : ImGuiChildFlags_Borders);
-        if (m_showConnectionsWorkspace) ImGui::PopStyleVar();
-        if (m_showBackupManager) renderBackupManagerWindow();
+        if (flush) ImGui::PopStyleVar();
+        if (m_showSettingsWorkspace) renderSettingsPage();
+        else if (m_showBackupManager) renderBackupManagerWindow();
         else if (m_showAppsWorkspace) renderAppsPanel(m_appsWorkspacePanel,PanelSide::Left);
         else renderConnectionManager(m_connectionsWorkspacePanel);
         ImGui::EndChild();
     } else {
         // The content region can be narrower than the margin during resizes, and a
         // negative width would make the clamp bounds below cross.
-        float width = std::max(0.0f, ImGui::GetContentRegionAvail().x-14*s);
+        float width = std::max(0.0f, ImGui::GetContentRegionAvail().x-14*s-inspectorSpace);
         float gap=12*s;
         float leftWidth=std::clamp((width-gap)*m_prefs.paneSplit, std::min(240*s,width*0.3f), std::max(width*0.7f,width-240*s-gap));
         auto pane = [&](FilePanel& panel, PanelSide side, float paneWidth) {
@@ -2326,20 +2342,12 @@ void App::render() {
             ImVec4 border=ImGui::GetStyleColorVec4(ImGuiCol_Border);
             if(active) {
                 ImVec4 accent=ImGui::GetStyleColorVec4(ImGuiCol_CheckMark);
-                border=ImVec4(border.x+(accent.x-border.x)*0.45f,border.y+(accent.y-border.y)*0.45f,border.z+(accent.z-border.z)*0.45f,1);
+                border=ImVec4(border.x+(accent.x-border.x)*0.35f,border.y+(accent.y-border.y)*0.35f,border.z+(accent.z-border.z)*0.35f,1);
             }
             {
                 const ImVec2 paneMin=ImGui::GetCursorScreenPos();
-                const ImVec2 paneMax(paneMin.x+paneWidth,paneMin.y+bodyHeight);
-                const float rounding=ImGui::GetStyle().ChildRounding;
-                ImDrawList* parentDraw=ImGui::GetWindowDrawList();
-                if(active) {
-                    ImVec4 glow=ImGui::GetStyleColorVec4(ImGuiCol_CheckMark);glow.w=m_resolvedLightTheme?0.10f:0.07f;
-                    parentDraw->AddRectFilled(ImVec2(paneMin.x-3*s,paneMin.y-2*s),ImVec2(paneMax.x+3*s,paneMax.y+5*s),ImGui::GetColorU32(glow),rounding+4*s);
-                }
-                const ImVec4 body=ImGui::GetStyleColorVec4(ImGuiCol_ChildBg);
-                ui::gradientRect(parentDraw,paneMin,paneMax,ui::shade(body,m_resolvedLightTheme?0.0f:0.03f),
-                    ui::shade(body,m_resolvedLightTheme?-0.02f:-0.10f),rounding);
+                ImGui::GetWindowDrawList()->AddRectFilled(paneMin,ImVec2(paneMin.x+paneWidth,paneMin.y+bodyHeight),
+                    ImGui::GetColorU32(ImGuiCol_ChildBg),ImGui::GetStyle().ChildRounding);
             }
             ImGui::PushStyleColor(ImGuiCol_Border,border);
             ImGui::PushStyleColor(ImGuiCol_ChildBg,ImVec4(0,0,0,0));
@@ -2347,19 +2355,6 @@ void App::render() {
             ImGui::BeginChild(side==PanelSide::Left?"##LeftPanel":"##RightPanel",ImVec2(paneWidth,bodyHeight),ImGuiChildFlags_Borders,ImGuiWindowFlags_NoScrollbar);
             ImGui::PopStyleVar();ImGui::PopStyleColor(2);
             auto min=ImGui::GetWindowPos();auto size=ImGui::GetWindowSize();
-            if(active) {
-                ImDrawList* paneDraw=ImGui::GetWindowDrawList();
-                const float inset=ImGui::GetStyle().ChildRounding;
-                const float mid=min.x+size.x*0.5f;
-                ImVec4 bright=ImGui::GetStyleColorVec4(ImGuiCol_CheckMark);bright.w=0.85f;
-                ImVec4 tail=m_theme.gradientSecondary;tail.w=0.0f;
-                ImVec4 clear=bright;clear.w=0.0f;
-                ImVec4 secondary=m_theme.gradientSecondary;secondary.w=0.85f;
-                paneDraw->AddRectFilledMultiColor(ImVec2(min.x+inset,min.y+1),ImVec2(mid,min.y+1+2*s),
-                    ImGui::GetColorU32(clear),ImGui::GetColorU32(bright),ImGui::GetColorU32(bright),ImGui::GetColorU32(clear));
-                paneDraw->AddRectFilledMultiColor(ImVec2(mid,min.y+1),ImVec2(min.x+size.x-inset,min.y+1+2*s),
-                    ImGui::GetColorU32(secondary),ImGui::GetColorU32(tail),ImGui::GetColorU32(tail),ImGui::GetColorU32(secondary));
-            }
             if(side==PanelSide::Left){m_leftPanelMin=min;m_leftPanelMax=ImVec2(min.x+size.x,min.y+size.y);}
             else {m_rightPanelMin=min;m_rightPanelMax=ImVec2(min.x+size.x,min.y+size.y);}
             if(ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows))m_lastFocusedPanel=&panel;
@@ -2397,14 +2392,20 @@ void App::render() {
         ImGui::SameLine(0,0);
         pane(m_rightPanel,PanelSide::Right,width-gap-leftWidth);
     }
+    if (inspectorOpen) {
+        ImGui::SameLine(0,12*s);
+        ImGui::SetCursorPosY(bodyY);
+        renderWorkspaceDrawer(inspectorWidth,bodyHeight);
+    }
     ImGui::SetCursorPosX(0);
     ImGui::SetCursorPosY(bodyY+bodyHeight+8*s);
     renderTransferDock(dockHeight);
     ImGui::SetCursorPosY(bodyY+bodyHeight+8*s+dockHeight);
     renderStatusBar();
+    ImGui::EndChild();
     ImGui::End();
+    renderCommandPalette();
     renderOpenFileCard();
-    renderWorkspaceDrawer();
     if(m_showDeviceSettings)renderDeviceBar();
 
 
@@ -2422,9 +2423,9 @@ void App::render() {
     renderNotificationPopup();
     renderApkInstallDialog();
     renderCloseConfirmDialog();
-    if (m_showPreferences) renderPreferencesWindow();
+    if (m_showPreferences) { m_showPreferences = false; m_settingsSection = 0; switchWorkspace(Workspace::Settings); }
     if (m_showNicConfig) renderNicConfigWindow();
-    if (m_showThemeWindow) renderThemeWindow();
+    if (m_showThemeWindow) { m_showThemeWindow = false; m_settingsSection = 3; switchWorkspace(Workspace::Settings); }
 
     if (m_showDebugWindow) renderDebugWindow();
 
@@ -2671,355 +2672,36 @@ bool App::wantsHighFps() {
     return false;
 }
 
-void App::renderMenuBar() {
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10*ui::scale(), 10*ui::scale()));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10*ui::scale(), 9*ui::scale()));
-    if (ImGui::BeginPopup("##WorkspaceMenu")) {
-        if (ImGui::BeginMenu("File")) {
-            if (ImGui::MenuItem("Refresh All", "F5")) {
-                m_leftPanel.needsRefresh = true;
-                m_rightPanel.needsRefresh = true;
-            }
-            ImGui::Separator();
-            if (ImGui::MenuItem("Exit", "Alt+F4")) {
-                if (m_prefs.confirmOnClose) {
-                    m_showCloseConfirm = true;
-                } else {
-                    g_reallyQuit = true;
-                    PostMessage(g_mainHwnd, WM_CLOSE, 0, 0);
-                }
-            }
-            ImGui::EndMenu();
-        }
-        if (ImGui::BeginMenu("Edit")) {
-            if (ImGui::MenuItem("Preferences...")) {
-                m_showPreferences = true;
-            }
-            ImGui::EndMenu();
-        }
-        if (ImGui::BeginMenu("View")) {
-            ImGui::MenuItem("Show Hidden (Windows)", nullptr, &m_leftPanel.showHidden);
-            ImGui::MenuItem("Show Hidden (Android)", nullptr, &m_rightPanel.showHidden);
-            ImGui::Separator();
-            if (ImGui::MenuItem("Transfer details", nullptr, m_overlayVisible)) {
-                m_overlayVisible = !m_overlayVisible;
-            }
-            if (ImGui::MenuItem("Appearance...")) {
-                m_showThemeWindow = true;
-            }
-            ImGui::MenuItem("Activity log", "F12", &m_showDebugWindow);
-            ImGui::EndMenu();
-        }
-        if (ImGui::MenuItem("Backup Manager")) {
-            m_showBackupManager = true;
-            m_showAppsWorkspace = m_showConnectionsWorkspace = false;
-            m_backupManagerApps.clear();
-            m_backupManagerAppSelectionAnchor = -1;
-            m_backupManagerNeedsAppRefresh = true;
-            m_backupManagerNeedsBackupRefresh = true;
-            m_backupRootAccess = BackupRootAccess::Unknown;
-            m_backupRootAccessSerial.clear();
-        }
-        if (ImGui::BeginMenu("Transfer")) {
-            if (ImGui::MenuItem("Copy to Android  >>", "F6")) startTransfer(false);
-            if (ImGui::MenuItem("<< Copy to Windows", "F7")) startTransfer(true);
-            ImGui::Separator();
-            if (ImGui::MenuItem("Register APK Double-Click Installer")) {
-                registerApkAssociation();
-            }
-            ImGui::EndMenu();
-        }
-        if (ImGui::BeginMenu("Connection")) {
-            bool hasDevice = false;
-            std::string curSerial;
-            {
-                std::lock_guard<std::mutex> lk(m_deviceMutex);
-                if (m_selectedDevice >= 0 && m_selectedDevice < (int)m_devices.size() && m_devices[m_selectedDevice].state == "device") {
-                    hasDevice = true;
-                    curSerial = m_devices[m_selectedDevice].serial;
-                }
-            }
-            if (!hasDevice && deviceSession(0).connected && m_device.isServerRunning()) {
-                hasDevice = true;
-                curSerial = deviceSession(0).serial;
-            }
-
-            if (m_device.isServerRunning()) {
-                if (m_device.isDirectConnection())
-                    ImGui::TextColored(ImVec4(0.3f,1,0.5f,1), "Direct TCP: %s", m_device.deviceIp().c_str());
-                else
-                    ImGui::TextColored(ImVec4(0.7f,0.7f,0.7f,1), "ADB Forward");
-                ImGui::Separator();
-            }
-
-            if (m_asyncBusy) {
-                ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Working: %s", m_asyncStatus.c_str());
-            } else if (hasDevice) {
-                bool isDirect = m_device.isDirectConnection();
-                bool isConnected = m_device.isServerRunning();
-
-#if 0 // Hidden: superseded by USB 2x / WiFi 2x multi-pipe options
-                if (ImGui::MenuItem("Connection Mode...")) {
-                    m_showConnectionPopup = true;
-                }
-#endif
-                if (ImGui::MenuItem("Multi-NIC Configuration...")) {
-                    m_showNicConfig = true;
-                    if (m_detectedNics.empty())
-                        m_detectedNics = enumerateNics();
-                    m_nicTestResults.assign(m_detectedNics.size(), false);
-                    m_nicTestDone.assign(m_detectedNics.size(), false);
-                    m_nicTestReason.assign(m_detectedNics.size(), "");
-                }
-#if 0 // Hidden: superseded by USB 2x / WiFi 2x multi-pipe options. Logic preserved.
-                ImGui::Separator();
-
-                // Switch between connection types
-                if (isDirect) {
-                    if (ImGui::MenuItem("Switch to ADB Forward")) {
-                        m_preferAdbForward = true;
-                        std::string ser = curSerial;
-                        postAsync("Switching to ADB Forward...", [this, ser]() {
-                            m_device.disconnectTcp();
-                            m_device.runAdbCommand("-s " + ser + " forward tcp:" + std::to_string(AFM_PORT) + " tcp:" + std::to_string(AFM_PORT));
-                            if (m_device.connectTcp("127.0.0.1", AFM_PORT) && m_device.verifyConnection()) {
-                                m_statusMessage = "Switched to ADB Forward";
-                            } else {
-                                m_device.disconnectTcp();
-                                m_statusMessage = "ADB Forward failed";
-                                m_device.startServer(ser, m_preferAdbForward, m_prefs.rootEnabledForSerial(deviceIdentity(ser)));
-                            }
-                            m_statusTime = std::chrono::steady_clock::now();
-                        });
-                    }
-                } else {
-                    if (ImGui::MenuItem("Switch to Direct TCP")) {
-                        m_preferAdbForward = false;
-                        std::string ser = curSerial;
-                        postAsync("Switching to Direct TCP...", [this, ser]() {
-                            LOG_INFO("UI", "Manual switch to Direct TCP");
-                            std::string ip = m_device.detectDeviceIp(ser);
-                            // No tethering IP? Enable it first
-                            if (ip.empty()) {
-                                LOG_INFO("UI", "No tethering IP — enabling tethering");
-                                m_tetheringInProgress = true;
-                                m_device.tryEnableUsbTethering(ser);
-                                m_tetheringInProgress = false;
-                                ip = m_device.detectDeviceIp(ser);
-                            }
-                            if (!ip.empty()) {
-                                if (m_device.connectDirect(ip)) {
-                                    m_statusMessage = "Direct TCP: " + ip;
-                                } else {
-                                    m_statusMessage = "Direct TCP failed: " + m_device.lastError();
-                                }
-                            } else {
-                                m_statusMessage = "No USB tethering IP found — tethering may not be supported";
-                            }
-                            m_statusTime = std::chrono::steady_clock::now();
-                        });
-                    }
-                }
-
-                ImGui::Separator();
-
-                if (ImGui::MenuItem("Enable USB Tethering")) {
-                    std::string ser = curSerial;
-                    postAsync("Enabling USB tethering...", [this, ser]() {
-                        LOG_INFO("UI", "Manual tethering enable");
-                        if (m_device.tryEnableUsbTethering(ser)) {
-                            m_statusMessage = "USB tethering enabled";
-                            std::string ip = m_device.detectDeviceIp(ser);
-                            if (!ip.empty() && m_device.connectDirect(ip))
-                                m_statusMessage = "Tethering + Direct TCP: " + ip;
-                        } else {
-                            m_statusMessage = "Tethering unavailable";
-                        }
-                        m_statusTime = std::chrono::steady_clock::now();
-                    });
-                }
-#endif
-
-                ImGui::Separator();
-
-                // Dokan virtual drive mount (per device slot)
-                for (int slot = 0; slot < deviceSessionCount(); slot++) {
-                    if (!deviceSession(slot).connected) continue;
-                    auto& mgr = DeviceMountManager::instance(slot);
-                    std::string driveLetter = DeviceMountManager::availableMountPoint();
-                    std::string slotLabel = deviceSession(slot).serial;
-                    if (slotLabel.size() > 12) slotLabel = slotLabel.substr(0, 12) + "..";
-
-                    if (mgr.isMounted()) {
-                        std::string mp = mgr.mountPoint();
-                        ImGui::TextColored(ImVec4(0.3f,1,0.5f,1), "Mounted: %s (%s)", mp.c_str(), slotLabel.c_str());
-                        std::string unmountId = "Unmount " + mp + "##" + std::to_string(slot);
-                        if (ImGui::MenuItem(unmountId.c_str())) {
-                            postAsync("Unmounting...", [slot]() {
-                                DeviceMountManager::instance(slot).unmount();
-                            });
-                        }
-                        std::string openId = "Open " + mp + " in Explorer##" + std::to_string(slot);
-                        if (ImGui::MenuItem(openId.c_str())) {
-                            ShellExecuteA(nullptr, "explore", mp.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-                        }
-                    } else {
-                        std::string mountId = "Mount " + slotLabel + " as " + driveLetter + "##" + std::to_string(slot);
-                        if (ImGui::MenuItem(mountId.c_str())) {
-                            std::string sr = deviceSession(slot).storageRoot;
-                            postAsync("Mounting virtual drive...", [this, slot, sr, driveLetter]() {
-                                if (DeviceMountManager::instance(slot).mount(&deviceSession(slot).client, sr, driveLetter)) {
-                                    m_statusMessage = "Mounted: " + driveLetter;
-                                    ShellExecuteA(nullptr, "explore", driveLetter.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-                                } else {
-                                    m_statusMessage = "Mount failed — is Dokan driver installed?";
-                                }
-                                m_statusTime = std::chrono::steady_clock::now();
-                            });
-                        }
-                    }
-                }
-
-                ImGui::Separator();
-
-                // WiFi ADB options
-                if (ImGui::BeginMenu("WiFi ADB")) {
-                    if (ImGui::MenuItem("Setup Wizard...", nullptr, false, hasDevice)) {
-                        openWifiWizard();
-                    }
-                    if (ImGui::MenuItem("Pair (Android 11+)...")) {
-                        openWifiPairing();
-                    }
-                    ImGui::Separator();
-                    if (!m_prefs.savedWifiDevices.empty()) {
-                        ImGui::TextDisabled("Saved devices:");
-                        for (int i = 0; i < (int)m_prefs.savedWifiDevices.size(); i++) {
-                            auto& w = m_prefs.savedWifiDevices[i];
-                            std::string label = w.wifiIp + ":" + std::to_string(w.port);
-                            if (!w.serial.empty()) label += " (" + w.serial.substr(0, 8) + ")";
-                            ImGui::PushID(i);
-                            if (ImGui::MenuItem(label.c_str())) {
-                                // Manual connect to saved device
-                                std::string ip = w.wifiIp;
-                                int port = w.port;
-                                postAsync("Connecting WiFi...", [this, ip, port]() {
-                                    std::string connectAddr = ip + ":" + std::to_string(port);
-                                    std::string result = m_device.runAdbCommand("connect " + connectAddr, 4000);
-                                    if (result.find("connected") != std::string::npos &&
-                                        result.find("failed") == std::string::npos) {
-                                        connectDeviceBySerialNow(connectAddr);
-                                    } else {
-                                        m_statusMessage = result;
-                                    }
-                                    m_statusTime = std::chrono::steady_clock::now();
-                                });
-                            }
-                            ImGui::SameLine();
-                            if (modernSmallButton("X")) {
-                                m_prefs.savedWifiDevices.erase(m_prefs.savedWifiDevices.begin() + i);
-                                m_prefs.save();
-                            }
-                            ImGui::PopID();
-                        }
-                    }
-                    ImGui::EndMenu();
-                }
-
-                ImGui::Separator();
-
-                if (ImGui::MenuItem("Reconnect Server")) {
-                    std::string ser = curSerial;
-                    bool preferForward = m_preferAdbForward;
-                    postAsync("Reconnecting server...", [this, ser, preferForward]() {
-                        LOG_INFO("UI", std::string("Manual reconnect (prefer ") + (preferForward ? "ADB Forward" : "Direct TCP") + ")");
-                        m_device.stopServer();
-                        bool useRoot = m_prefs.rootEnabledForSerial(deviceIdentity(ser));
-                        m_device.startServer(ser, preferForward, useRoot);
-                        m_statusMessage = m_device.isServerRunning()
-                            ? ("Reconnected via " + std::string(m_device.isDirectConnection() ? "Direct TCP" : "ADB Forward"))
-                            : ("Reconnect failed: " + m_device.lastError());
-                        m_statusTime = std::chrono::steady_clock::now();
-                    });
-                }
-
-                if (ImGui::MenuItem("Restart ADB Daemon")) {
-                    postAsync("Restarting ADB daemon...", [this]() {
-                        LOG_INFO("UI", "Manual ADB daemon restart");
-                        m_device.runAdbCommand("kill-server");
-                        std::this_thread::sleep_for(std::chrono::milliseconds(500));
-                        m_device.runAdbCommand("start-server");
-                        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-                        m_statusMessage = "ADB daemon restarted";
-                        m_statusTime = std::chrono::steady_clock::now();
-                    });
-                }
-            } else {
-                ImGui::TextDisabled("No device connected");
-
-                if (ImGui::MenuItem("Restart ADB Daemon")) {
-                    postAsync("Restarting ADB daemon...", [this]() {
-                        LOG_INFO("UI", "Manual ADB daemon restart");
-                        m_device.runAdbCommand("kill-server");
-                        std::this_thread::sleep_for(std::chrono::milliseconds(500));
-                        m_device.runAdbCommand("start-server");
-                        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-                        m_statusMessage = "ADB daemon restarted";
-                        m_statusTime = std::chrono::steady_clock::now();
-                    });
-                }
-            }
-
-            ImGui::EndMenu();
-        }
-
-        if (ImGui::BeginMenu("Help")) {
-            if (ImGui::MenuItem("About")) {
-                m_showAboutPopup = true;
-            }
-            ImGui::EndMenu();
-        }
-
-        ImGui::EndPopup();
-    }
-    ImGui::PopStyleVar(2);
-}
-
 void App::renderCompareToolbar() {
-    ImGui::Separator();
+    const float s = ui::scale();
+    const float h = ui::controlHeight();
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    const float width = ImGui::GetContentRegionAvail().x;
+    ui::PanelStyle theme(m_resolvedLightTheme);
+    const float line = ImGui::GetTextLineHeight();
+    const float textY = std::round(origin.y + (h - line) * 0.5f);
+    float x = origin.x;
 
-    bool compareWasEnabled = m_compareEnabled;
-    if (modernButton(m_compareEnabled ? "Compare: On" : "Compare", ImVec2(0, 0), compareWasEnabled ? ButtonTone::Primary : ButtonTone::Secondary)) {
-        m_compareEnabled = !m_compareEnabled;
-        m_compareDirty = true;
+    ImFont* bold = ui::semiboldFont ? ui::semiboldFont : ImGui::GetFont();
+    draw->AddText(bold, ImGui::GetFontSize(), ImVec2(x, textY), theme.color(theme.text), "Compare");
+    x += bold->CalcTextSizeA(ImGui::GetFontSize(), FLT_MAX, 0, "Compare").x + 16 * s;
+
+    const char* modes[] = { "Both", "Left", "Right" };
+    const CompareHighlightMode values[] = { CompareHighlightMode::Both, CompareHighlightMode::LeftOnly, CompareHighlightMode::RightOnly };
+    const float modeW = std::max(64 * s, ImGui::CalcTextSize("Right").x + 28 * s);
+    for (int i = 0; i < 3; ++i) {
+        ImGui::SetCursorScreenPos(ImVec2(x, origin.y));
+        ImGui::PushID(i);
+        if (ui::button(modes[i], ui::Icon::None, m_compareMode == values[i] ? ui::Appearance::Selected : ui::Appearance::Secondary, ImVec2(modeW, h),
+                i == 0 ? "Highlight missing items in both panes" : i == 1 ? "Highlight only in the left pane" : "Highlight only in the right pane"))
+            m_compareMode = values[i];
+        ImGui::PopID();
+        x += modeW + 4 * s;
     }
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Highlight items in the current folder that are missing from the other pane");
-
-    ImGui::SameLine(0, 8);
-    ImGui::BeginDisabled(!m_compareEnabled);
-
-    const char* currentMode = "Both sides";
-    if (m_compareMode == CompareHighlightMode::LeftOnly) currentMode = "Left side";
-    else if (m_compareMode == CompareHighlightMode::RightOnly) currentMode = "Right side";
-
-    ImGui::SetNextItemWidth(130.0f);
-    if (ui::beginCombo("##CompareMode", currentMode)) {
-        if (ImGui::Selectable("Both sides", m_compareMode == CompareHighlightMode::Both)) {
-            m_compareMode = CompareHighlightMode::Both;
-        }
-        if (ImGui::Selectable("Left side", m_compareMode == CompareHighlightMode::LeftOnly)) {
-            m_compareMode = CompareHighlightMode::LeftOnly;
-        }
-        if (ImGui::Selectable("Right side", m_compareMode == CompareHighlightMode::RightOnly)) {
-            m_compareMode = CompareHighlightMode::RightOnly;
-        }
-        ImGui::EndCombo();
-    }
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Choose which pane shows items that do not exist on the opposite pane");
-
-    ImGui::SameLine(0, 8);
-    if (ui::checkbox("Size/hash##CompareContent", &m_compareContentEnabled)) {
+    x += 12 * s;
+    ImGui::SetCursorScreenPos(ImVec2(x, std::round(origin.y + (h - ImGui::GetFrameHeight()) * 0.5f)));
+    if (ui::checkbox("Compare contents##CompareContent", &m_compareContentEnabled)) {
         std::lock_guard<std::mutex> lk(m_compareMutex);
         m_compareContentSignature.clear();
         m_compareContent.clear();
@@ -3030,11 +2712,20 @@ void App::renderCompareToolbar() {
         m_compareContentGeneration++;
         m_compareDirty = true;
     }
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("For names that exist on both sides, compare file size and SHA-256 hash");
+    ui::tooltip("Compare size and SHA-256 for names on both sides");
+    x = ImGui::GetItemRectMax().x + 20 * s;
 
-    ImGui::SameLine(0, 8);
-    if (modernSmallButton("Recheck")) {
+    // Right side: recheck and close
+    const float closeW = h;
+    const float recheckW = ImGui::CalcTextSize("Recheck").x + 48 * s;
+    float right = origin.x + width;
+    ImGui::SetCursorScreenPos(ImVec2(right - closeW, origin.y));
+    if (ui::button("##CloseCompare", ui::Icon::Close, ui::Appearance::Quiet, ImVec2(closeW, h), "Stop comparing")) {
+        m_compareEnabled = false;
+        m_compareDirty = true;
+    }
+    ImGui::SetCursorScreenPos(ImVec2(right - closeW - 6 * s - recheckW, origin.y));
+    if (ui::button("Recheck", ui::Icon::Refresh, ui::Appearance::Secondary, ImVec2(recheckW, h), "Refresh both folders and compare again")) {
         m_leftPanel.needsRefresh = true;
         m_rightPanel.needsRefresh = true;
         {
@@ -3044,27 +2735,35 @@ void App::renderCompareToolbar() {
         }
         m_compareDirty = true;
     }
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Refresh both folders and compare again");
+    right -= closeW + recheckW + 26 * s;
 
-    ImGui::EndDisabled();
-
-    ImGui::SameLine(0, 12);
-    ImGui::AlignTextToFramePadding();
-    if (m_compareEnabled) {
-        if (m_compareContentEnabled) {
-            ImGui::TextDisabled("Missing L %d, R %d. Size %d. Hash ok %d, diff %d, errors %d%s",
-                m_compareMissingLeftCount, m_compareMissingRightCount,
-                m_compareSizeMismatchCount, m_compareHashMatchCount,
-                m_compareHashMismatchCount, m_compareHashErrorCount,
-                m_compareContentBusy ? ". Hashing..." : "");
-        } else {
-            ImGui::TextDisabled("Missing, left %d, right %d", m_compareMissingLeftCount, m_compareMissingRightCount);
-        }
-    } else {
-        ImGui::TextDisabled("Compare current folders");
+    // Result counts
+    struct Count { const char* label; int value; ImVec4 ink; };
+    std::vector<Count> counts = {
+        {"Only left", m_compareMissingLeftCount, theme.blue},
+        {"Only right", m_compareMissingRightCount, theme.blue},
+    };
+    if (m_compareContentEnabled) {
+        counts.push_back({"Size differs", m_compareSizeMismatchCount, theme.gold});
+        counts.push_back({"Hash differs", m_compareHashMismatchCount, theme.red});
+        counts.push_back({"Identical", m_compareHashMatchCount, theme.green});
+        if (m_compareHashErrorCount > 0) counts.push_back({"Errors", m_compareHashErrorCount, theme.red});
     }
-    ImGui::Separator();
+    for (const auto& count : counts) {
+        const std::string label = std::string(count.label) + " " + std::to_string(count.value);
+        const float w = ImGui::CalcTextSize(label.c_str()).x + 16 * s;
+        if (x + w > right) break;
+        ImVec4 fill = count.ink; fill.w = count.value > 0 ? 0.14f : 0.06f;
+        const float ph = std::round(line + 8 * s);
+        const float py = std::round(origin.y + (h - ph) * 0.5f);
+        draw->AddRectFilled(ImVec2(x, py), ImVec2(x + w, py + ph), theme.color(fill), 4 * s);
+        draw->AddText(ImVec2(x + 8 * s, std::round(py + (ph - line) * 0.5f)), theme.color(count.value > 0 ? count.ink : theme.muted), label.c_str());
+        x += w + 6 * s;
+    }
+    if (m_compareContentEnabled && m_compareContentBusy && x + 80 * s < right)
+        draw->AddText(ImVec2(x + 4 * s, textY), theme.color(theme.muted), "Hashing");
+    ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + h));
+    ImGui::Dummy(ImVec2(width, 1));
 }
 
 void App::updateCompareHighlights() {
@@ -4111,7 +3810,7 @@ void App::renderPanel(FilePanel& panel, PanelSide side) {
                           ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_Sortable;
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * directoryContentAlpha);
     ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(10*ui::scale(),(m_prefs.compactRows?3.0f:6.0f)*ui::scale()));
-    ImVec2 tableSize(0,std::max(40.0f,ImGui::GetContentRegionAvail().y-std::max(28*ui::scale(),ImGui::GetFontSize()+12*ui::scale())));
+    ImVec2 tableSize(0,std::max(40.0f,ImGui::GetContentRegionAvail().y-std::max(30*ui::scale(),ImGui::GetFontSize()+14*ui::scale())));
     if (ImGui::BeginTable(("##FilesV2" + std::string(label)).c_str(), 3, tf, tableSize)) {
         ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_DefaultSort, 1.0f);
         ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, 66*ui::textScale());
@@ -4452,7 +4151,7 @@ void App::renderPanel(FilePanel& panel, PanelSide side) {
                     m_contextPanel = &panel; m_showNewFolderPopup = true;
                 }
                 if (!m_clipboardPaths.empty()) {
-                    const char* pasteLabel = m_clipboardCut ? "Move Here" : "Paste";
+                    const char* pasteLabel = m_clipboardCut ? "Move here" : "Paste";
                     if (ImGui::MenuItem(pasteLabel, "Ctrl+V")) {
                         performClipboardPaste(panel);
                     }
@@ -4531,8 +4230,7 @@ void App::renderPanel(FilePanel& panel, PanelSide side) {
     }
 
     ImGui::PopStyleVar(2);
-    ImGui::Separator();
-    ImGui::TextDisabled("%d items%s",panel.entryCount(),panel.selectedIndices.empty()?"":("  |  "+std::to_string(panel.selectedIndices.size())+" selected").c_str());
+    renderPaneFooter(panel);
 }
 
 void App::drawProgressBar(float fraction, const char* overlayText, float height,
@@ -5485,24 +5183,21 @@ void App::renderAppsPanel(FilePanel& panel, PanelSide side) {
         m_lastFocusedPanel = &panel;
     }
 
-    if(ui::button("Select all",ui::Icon::Check,ui::Appearance::Quiet,ImVec2(110*s,28*s))) {
-        for(int index:visibleAppIndices)panel.selectedIndices.insert(index);
-    }
-    ImGui::SameLine(0,4*s);
-    ImGui::BeginDisabled(panel.selectedIndices.empty());
-    if(ui::button("Clear selection",ui::Icon::Close,ui::Appearance::Quiet,ImVec2(140*s,28*s)))panel.selectedIndices.clear();
-    ImGui::EndDisabled();
-    ImGui::SameLine(0,16*s);
     {
-        const std::string summary=panel.refreshInProgress?"Loading apps...":std::to_string(visibleAppIndices.size())+" apps, "+
-            std::to_string(panel.selectedIndices.size())+" selected";
-        const ImVec2 chip=ImGui::GetCursorScreenPos();
-        const ImVec2 textSize=ImGui::CalcTextSize(summary.c_str());
-        const ImVec2 chipSize(textSize.x+24*s,26*s);
-        ImDrawList* draw=ImGui::GetWindowDrawList();
-        draw->AddRectFilled(ImVec2(chip.x,chip.y+1*s),ImVec2(chip.x+chipSize.x,chip.y+1*s+chipSize.y),ImGui::GetColorU32(ImGuiCol_Button),chipSize.y*0.5f);
-        draw->AddText(ImVec2(chip.x+12*s,chip.y+1*s+(chipSize.y-textSize.y)*0.5f),ImGui::GetColorU32(ImGuiCol_TextDisabled),summary.c_str());
-        ImGui::Dummy(ImVec2(chipSize.x,28*s));
+        const std::string summary=panel.refreshInProgress?"Loading apps":std::to_string(visibleAppIndices.size())+" apps"+
+            (panel.selectedIndices.empty()?std::string():", "+std::to_string(panel.selectedIndices.size())+" selected");
+        const float rowH=ui::controlHeight();
+        const ImVec2 p=ImGui::GetCursorScreenPos();
+        ImGui::GetWindowDrawList()->AddText(ImVec2(p.x,std::round(p.y+(rowH-ImGui::GetTextLineHeight())*0.5f)),ImGui::GetColorU32(ImGuiCol_TextDisabled),summary.c_str());
+        ImGui::Dummy(ImVec2(ImGui::CalcTextSize(summary.c_str()).x,rowH));
+        ImGui::SameLine(0,16*s);
+        if(ui::button("Select all",ui::Icon::None,ui::Appearance::Quiet,ImVec2(ImGui::CalcTextSize("Select all").x+24*s,rowH))) {
+            for(int index:visibleAppIndices)panel.selectedIndices.insert(index);
+        }
+        ImGui::SameLine(0,4*s);
+        ImGui::BeginDisabled(panel.selectedIndices.empty());
+        if(ui::button("Clear",ui::Icon::None,ui::Appearance::Quiet,ImVec2(ImGui::CalcTextSize("Clear").x+24*s,rowH)))panel.selectedIndices.clear();
+        ImGui::EndDisabled();
     }
     ImGui::Spacing();
 
@@ -5511,7 +5206,7 @@ void App::renderAppsPanel(FilePanel& panel, PanelSide side) {
     if (ImGui::BeginTable(("##AppsTbl" + sideId).c_str(), 4, tf)) {
         ImGui::TableSetupColumn("App Name", ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_DefaultSort, 0.28f);
         ImGui::TableSetupColumn("Package", ImGuiTableColumnFlags_WidthStretch, 0.32f);
-        ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, 78.0f);
+        ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, 84.0f*s);
         ImGui::TableSetupColumn("APK Path", ImGuiTableColumnFlags_WidthStretch, 0.40f);
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableHeadersRow();
@@ -5560,19 +5255,10 @@ void App::renderAppsPanel(FilePanel& panel, PanelSide side) {
                     const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
                     draw->AddRectFilled(ImVec2(a.x, a.y + 2*s), ImVec2(a.x + 3*s, b.y - 2*s), ImGui::GetColorU32(ImGuiCol_CheckMark), 2*s);
                 }
-                const ImVec4 tints[] = { theme.blue, theme.green, theme.gold, ui::rgb(196, 181, 253), ui::rgb(249, 168, 212) };
-                size_t hash = 0;
-                for (char c : app.packageName) hash = hash * 31 + (unsigned char)c;
-                const ImVec4 tint = tints[hash % 5];
-                ImVec4 tileFill = tint; tileFill.w = 0.16f;
                 const float tile = 24*s;
-                const ImVec2 tilePos(rowStart.x + 6*s, rowStart.y + (rowHeight - 4*s - tile) * 0.5f);
-                draw->AddRectFilled(tilePos, ImVec2(tilePos.x + tile, tilePos.y + tile), theme.color(tileFill), 7*s);
-                char initial[2] = { displayName.empty() ? '?' : (char)std::toupper((unsigned char)displayName[0]), 0 };
-                ImFont* initialFont = ui::semiboldFont ? ui::semiboldFont : ImGui::GetFont();
-                const ImVec2 initialSize = initialFont->CalcTextSizeA(13*s, FLT_MAX, 0, initial);
-                draw->AddText(initialFont, 13*s, ImVec2(tilePos.x + (tile - initialSize.x) * 0.5f, tilePos.y + (tile - initialSize.y) * 0.5f),
-                    theme.color(tint), initial);
+                const ImVec2 tilePos(rowStart.x + 6*s, std::round(rowStart.y + (rowHeight - 4*s - tile) * 0.5f));
+                draw->AddRectFilled(tilePos, ImVec2(tilePos.x + tile, tilePos.y + tile), ImGui::GetColorU32(ImGuiCol_FrameBgHovered), 6*s);
+                ui::icon(ui::Icon::Apps, ImVec2(tilePos.x + 4*s, tilePos.y + 4*s), tile - 8*s, ImGui::GetColorU32(ImGuiCol_TextDisabled));
                 ui::drawTextClipped(ImVec2(tilePos.x + tile + 10*s, rowStart.y + (rowHeight - 4*s - ImGui::GetTextLineHeight()) * 0.5f),
                     displayName, nameWidth - tile - 22*s, ImGui::GetColorU32(ImGuiCol_Text));
             }
@@ -5618,9 +5304,11 @@ void App::renderAppsPanel(FilePanel& panel, PanelSide side) {
             ImGui::TableNextColumn();
             {
                 const ImVec2 cell = ImGui::GetCursorScreenPos();
-                const float pillWidth = std::min(ImGui::GetContentRegionAvail().x, 64*s);
-                theme.pill(ImVec2(cell.x + (ImGui::GetContentRegionAvail().x - pillWidth) * 0.5f, cell.y + (rowHeight - 4*s - 22*s) * 0.5f),
-                    ImVec2(pillWidth, 22*s), ui::Icon::None, app.isSystem ? "System" : "User", app.isSystem ? theme.gold : theme.blue);
+                const char* typeLabel = app.isSystem ? "System" : "User";
+                const float pillWidth = std::min(ImGui::GetContentRegionAvail().x, ImGui::CalcTextSize(typeLabel).x + 16*s);
+                const float pillHeight = std::round(ImGui::GetTextLineHeight() + 8*s);
+                theme.pill(ImVec2(cell.x, std::round(cell.y + (rowHeight - 4*s - pillHeight) * 0.5f)),
+                    ImVec2(pillWidth, pillHeight), ui::Icon::None, typeLabel, app.isSystem ? theme.muted : theme.blue);
                 ImGui::Dummy(ImVec2(pillWidth, rowHeight - 4*s));
             }
             ImGui::TableNextColumn();
@@ -7483,14 +7171,16 @@ void App::renderBackupManagerWindow() {
         ImGui::PushStyleColor(ImGuiCol_Header, selection);
     }
 
-    struct BackupOption { const char* label; bool* value; bool rootOnly = false; };
-    BackupOption options[] = {
+    struct BackupOption { const char* label; bool* value; bool rootOnly = false; int tab = 0; };
+    BackupOption allOptions[] = {
         {"APK", &m_backupIncludeApk}, {"App data", &m_backupIncludeData, true},
-        {"Device protected", &m_backupIncludeDeData, true}, {"External", &m_backupIncludeExternalData},
+        {"Device protected data", &m_backupIncludeDeData, true}, {"External data", &m_backupIncludeExternalData},
         {"OBB", &m_backupIncludeObb}, {"Media", &m_backupIncludeMedia},
         {"Skip cache folders", &m_backupExcludeCache}, {"Show system apps", &m_backupShowSystemApps},
-        {"Restore permissions", &m_backupRestorePermissions}, {"Allow downgrade", &m_backupAllowDowngrade}
+        {"Restore permissions", &m_backupRestorePermissions, false, 1}, {"Allow downgrade", &m_backupAllowDowngrade, false, 1}
     };
+    std::vector<BackupOption> options;
+    for (const auto& option : allOptions) if (option.tab == m_backupTab) options.push_back(option);
     const float toolbarWidth = ImGui::GetContentRegionAvail().x - 28 * s;
     float optionX = 0;
     int optionRows = 1;
@@ -7500,21 +7190,31 @@ void App::renderBackupManagerWindow() {
         optionX += w;
     }
     const bool narrowToolbar = toolbarWidth < 980 * s;
-    const float titleRowH = (narrowToolbar ? 82 : 46) * s;
-    const float headerH = titleRowH + 60 * s + optionRows * (ImGui::GetFrameHeight() + 8 * s);
+    const float titleRowH = (narrowToolbar ? 88 : 48) * s;
+    const float headerH = titleRowH + 56 * s + optionRows * (ImGui::GetFrameHeight() + 8 * s);
     ImGui::BeginChild("##BackupToolbar", ImVec2(0, headerH), ImGuiChildFlags_Borders,
         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     ImVec2 toolbar = ImGui::GetCursorScreenPos();
     float width = ImGui::GetContentRegionAvail().x;
-    theme.tile(ui::Icon::Backup, toolbar, 32, theme.blue);
-    theme.label(ImVec2(toolbar.x + 46 * s, toolbar.y + 4 * s), "Backup Manager", 202 * s, theme.text, 20, true);
-    if (theme.button("##BackupToFiles", "Back to File Manager", ui::Icon::Back,
-        ImVec2(toolbar.x + 253 * s, toolbar.y), ImVec2(188 * s, 32 * s), theme.muted)) m_showBackupManager = false;
+    {
+        const char* tabs[] = { "Back up", "Restore" };
+        float tabX = toolbar.x;
+        for (int i = 0; i < 2; ++i) {
+            const float tabW = ImGui::CalcTextSize(tabs[i]).x + 32 * s;
+            ImGui::SetCursorScreenPos(ImVec2(tabX, toolbar.y));
+            ImGui::PushID(i);
+            if (ui::button(tabs[i], ui::Icon::None, m_backupTab == i ? ui::Appearance::Selected : ui::Appearance::Quiet, ImVec2(tabW, 32 * s)))
+                m_backupTab = i;
+            ImGui::PopID();
+            tabX += tabW + 4 * s;
+        }
+    }
     std::string root = getBackupsRootPath();
-    float storageX = narrowToolbar ? toolbar.x : toolbar.x + 458 * s;
+    float storageX = narrowToolbar ? toolbar.x : toolbar.x + 220 * s;
     float storageY = toolbar.y + (narrowToolbar ? 44 * s : 0);
     float folderX = toolbar.x + width - 128 * s;
-    theme.label(ImVec2(storageX, storageY + 8 * s), "Storage: " + root, folderX - storageX - 18 * s, theme.muted, 13);
+    ui::drawTextClipped(ImVec2(storageX, std::round(storageY + (32 * s - ImGui::GetTextLineHeight()) * 0.5f)), "Saved in " + root,
+        folderX - storageX - 18 * s, theme.color(theme.muted));
     ImGui::SetCursorScreenPos(ImVec2(storageX, storageY));
     ImGui::InvisibleButton("##BackupStoragePath", ImVec2(std::max(1.0f, folderX - storageX - 18 * s), 32 * s));
     ui::tooltip(root.c_str());
@@ -7564,10 +7264,10 @@ void App::renderBackupManagerWindow() {
     }
     bool hasDevice = deviceSession(m_backupManagerSlot).connected;
     bool backupRootEnabled = m_backupRootAccess == BackupRootAccess::Available;
-    const char* capability = !hasDevice ? "Connect a device to check backup capabilities" :
-        m_backupRootAccess == BackupRootAccess::Checking ? "Checking root access..." :
-        backupRootEnabled ? "Root access available, full backup enabled" :
-        m_backupRootAccess == BackupRootAccess::Unavailable ? "Standard backup, private app data unavailable" : "Checking backup capabilities...";
+    const char* capability = !hasDevice ? "No device" :
+        m_backupRootAccess == BackupRootAccess::Checking ? "Checking root" :
+        backupRootEnabled ? "Root: full backup" :
+        m_backupRootAccess == BackupRootAccess::Unavailable ? "No root: APK and shared data only" : "Checking root";
     theme.status(ImVec2(toolbar.x + 438 * s, deviceY + 8 * s), capability,
         backupRootEnabled, width - 438 * s);
     float optionsY = deviceY + 45 * s;
@@ -7576,16 +7276,7 @@ void App::renderBackupManagerWindow() {
     for (auto& option : options) {
         float w = ImGui::CalcTextSize(option.label).x + ImGui::GetFrameHeight() + 34 * s;
         if (optionX > 0 && optionX + w > width) { optionsY += ImGui::GetFrameHeight() + 10 * s; optionX = 0; }
-        {
-            const ImVec2 chipMin(toolbar.x + optionX, optionsY - 2 * s);
-            const ImVec2 chipMax(toolbar.x + optionX + w - 10 * s, optionsY + ImGui::GetFrameHeight() + 2 * s);
-            const bool on = *option.value && !(option.rootOnly && !backupRootEnabled);
-            ImVec4 fill = ImGui::GetStyleColorVec4(ImGuiCol_CheckMark); fill.w = on ? 0.09f : 0.0f;
-            ImVec4 edge = on ? ImGui::GetStyleColorVec4(ImGuiCol_CheckMark) : theme.border; edge.w = on ? 0.35f : 0.8f;
-            ImGui::GetWindowDrawList()->AddRectFilled(chipMin, chipMax, theme.color(fill), (chipMax.y - chipMin.y) * 0.5f);
-            ImGui::GetWindowDrawList()->AddRect(chipMin, chipMax, theme.color(edge), (chipMax.y - chipMin.y) * 0.5f);
-        }
-        ImGui::SetCursorScreenPos(ImVec2(toolbar.x + optionX + 6 * s, optionsY));
+        ImGui::SetCursorScreenPos(ImVec2(toolbar.x + optionX, optionsY));
         ImGui::BeginDisabled(option.rootOnly && !backupRootEnabled);
         if (ui::checkbox(option.label, option.value) && option.value == &m_backupShowSystemApps) {
             m_backupManagerAppPage = 0;
@@ -7593,7 +7284,7 @@ void App::renderBackupManagerWindow() {
                 for (auto& row : m_backupManagerApps) if (row.app.isSystem) row.selected = false;
         }
         ImGui::EndDisabled();
-        if (option.rootOnly && !backupRootEnabled) ui::tooltip("Root access is required for private app data.");
+        if (option.rootOnly && !backupRootEnabled) ui::tooltip("Requires root");
         optionX += w;
     }
     ImGui::EndChild();
@@ -7660,7 +7351,7 @@ void App::renderBackupManagerWindow() {
     float availableY = ImGui::GetContentRegionAvail().y;
     float bodyH = availableY - bottomBarH - ImGui::GetStyle().ItemSpacing.y;
     if (bodyH < 80.0f) bodyH = 80.0f;
-    float columnW = (ImGui::GetContentRegionAvail().x - 12 * s) * 0.54f;
+    float columnW = ImGui::GetContentRegionAvail().x;
 
     std::string filter(m_backupManagerSearch);
     std::transform(filter.begin(), filter.end(), filter.begin(), ::tolower);
@@ -7811,6 +7502,7 @@ void App::renderBackupManagerWindow() {
         ImGuiTableFlags_BordersOuter | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_ScrollY |
         ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoBordersInBody;
     float tableH = 0;
+    if (m_backupTab == 0) {
     ImGui::BeginChild("##BackupAppsPane", ImVec2(columnW, bodyH), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
     int appCount = 0;
     for (const auto& row : m_backupManagerApps) if (m_backupShowSystemApps || !row.app.isSystem) ++appCount;
@@ -7957,8 +7649,9 @@ void App::renderBackupManagerWindow() {
         ImGui::EndCombo();
     }
     ImGui::EndChild();
-    ImGui::SameLine(0, 12 * s);
+    }
 
+    if (m_backupTab == 1) {
     ImGui::BeginChild("##BackupRestorePane", ImVec2(0, bodyH), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
         if (m_backupManagerJobOpen) {
             paneHeading("Backup Job", "##BackupJobAppSearch", "Search app name or package...",
@@ -8216,37 +7909,47 @@ void App::renderBackupManagerWindow() {
             }
         }
     ImGui::EndChild();
+    }
 
     ImGui::PushStyleColor(ImGuiCol_ChildBg, theme.background);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 6 * s));
     ImGui::BeginChild("##BackupManagerBottomBar", ImVec2(0, bottomBarH), 0, ImGuiWindowFlags_NoScrollbar);
     ImVec2 actions = ImGui::GetCursorScreenPos();
-    ImGui::BeginDisabled(!hasDevice || !anyApp || m_asyncBusy.load());
-    if (theme.button("##BackupSelectedAction", "Back Up Selected Apps", ui::Icon::Backup,
-        actions, ImVec2(218 * s, 34 * s), ui::rgb(255, 255, 255), 1)) startBackupManagerBackup();
-    ImGui::EndDisabled();
+    float actionRight = actions.x;
+    if (m_backupTab == 0) {
+        ImGui::BeginDisabled(!hasDevice || !anyApp || m_asyncBusy.load());
+        const char* label = "Back up selected apps";
+        const float w = ImGui::CalcTextSize(label).x + 52 * s;
+        if (theme.button("##BackupSelectedAction", label, ui::Icon::Backup, actions, ImVec2(w, 34 * s), ui::rgb(255, 255, 255), 1)) startBackupManagerBackup();
+        ImGui::EndDisabled();
+        actionRight = actions.x + w + 12 * s;
+    }
     bool hasRestoreSelection = anyBackup;
     if (m_backupManagerJobOpen) {
         hasRestoreSelection = std::any_of(m_backupManagerJobApps.begin(), m_backupManagerJobApps.end(),
             [](const auto& row) { return row.selected; });
     }
-    ImGui::BeginDisabled(!hasDevice || !hasRestoreSelection || m_asyncBusy.load());
-    if (theme.button("##RestoreSelectedAction", m_backupManagerJobOpen ? "Restore Selected Apps" : "Restore Selected Backups", ui::Icon::Refresh,
-        ImVec2(actions.x + 230 * s, actions.y), ImVec2(230 * s, 34 * s), theme.muted)) {
-        if (m_backupManagerJobOpen) {
-            std::vector<std::string> paths;
-            for (const auto& row : m_backupManagerJobApps) if (row.selected) paths.push_back(row.record.backupPath);
-            startBackupManagerRestorePaths(std::move(paths));
-        } else startBackupManagerRestore();
+    if (m_backupTab == 1) {
+        ImGui::BeginDisabled(!hasDevice || !hasRestoreSelection || m_asyncBusy.load());
+        const char* label = m_backupManagerJobOpen ? "Restore selected apps" : "Restore selected backups";
+        const float w = ImGui::CalcTextSize(label).x + 52 * s;
+        if (theme.button("##RestoreSelectedAction", label, ui::Icon::Refresh, actions, ImVec2(w, 34 * s), ui::rgb(255, 255, 255), 1)) {
+            if (m_backupManagerJobOpen) {
+                std::vector<std::string> paths;
+                for (const auto& row : m_backupManagerJobApps) if (row.selected) paths.push_back(row.record.backupPath);
+                startBackupManagerRestorePaths(std::move(paths));
+            } else startBackupManagerRestore();
+        }
+        ImGui::EndDisabled();
+        actionRight = actions.x + w + 12 * s;
     }
-    ImGui::EndDisabled();
     if (m_backupProgressActive) {
         const char* operation = m_backupProgressIsRestore ? "Restore" : "Backup";
         bool paused = m_backupPauseRequested.load();
         std::string pauseLabel = paused ? "Resume " : "Pause ";
         pauseLabel += operation;
         if (theme.button("##BackupPauseAction", pauseLabel.c_str(), paused ? ui::Icon::Play : ui::Icon::Pause,
-            ImVec2(actions.x + 476 * s, actions.y), ImVec2(150 * s, 34 * s), theme.text)) {
+            ImVec2(actionRight, actions.y), ImVec2(150 * s, 34 * s), theme.text)) {
             m_backupPauseRequested = !paused;
             m_backupProgressStageLabel = paused ? std::string("Resuming ") + operation :
                 std::string(operation) + " paused";
@@ -8256,7 +7959,7 @@ void App::renderBackupManagerWindow() {
         std::string stopLabel = "Stop ";
         stopLabel += operation;
         if (theme.button("##BackupStopAction", stopLabel.c_str(), ui::Icon::Close,
-            ImVec2(actions.x + 636 * s, actions.y), ImVec2(136 * s, 34 * s), theme.red, 3)) {
+            ImVec2(actionRight + 160 * s, actions.y), ImVec2(136 * s, 34 * s), theme.red, 3)) {
             m_backupCancelRequested = true;
             m_backupPauseRequested = false;
             m_backupProgressStageLabel = std::string("Stopping ") + operation;
@@ -8273,7 +7976,7 @@ void App::renderBackupManagerWindow() {
         if (!m_statusMessage.empty() && elapsed < std::chrono::seconds(15))
             statusText = m_statusMessage;
         else if (hasDevice)
-            statusText = "Backup capability ready";
+            statusText = "";
         else
             statusText = "No device connected";
     }
@@ -8962,9 +8665,14 @@ void App::startWizardWifiSetup() {
         };
         try {
             const std::string wifiSerial = ip + ":5555";
+            const std::string unreachable = "This PC cannot reach your phone at " + ip +
+                ". Make sure both are on the same network and that no VPN or router setting "
+                "(such as client or AP isolation) blocks devices from talking to each other, then try again.";
             auto connectWifi = [&](std::string& output) {
                 for (int attempt = 0; attempt < 2; ++attempt) {
-                    output = m_device.runAdbCommand("connect " + wifiSerial, 8000);
+                    // ADB needs up to 21 seconds to report an unreachable phone, so leave
+                    // it enough time to return its own error instead of a bare timeout.
+                    output = m_device.runAdbCommand("connect " + wifiSerial, 25000);
                     if (output.find("connected") == std::string::npos || output.find("failed") != std::string::npos)
                         return false;
                     auto state = m_device.runAdbCommandResult("-s " + wifiSerial + " get-state", 5000);
@@ -8975,20 +8683,58 @@ void App::startWizardWifiSetup() {
                 output = "The phone did not respond at " + wifiSerial + ".";
                 return false;
             };
-            // Switching ADB to TCP mode restarts it on the phone and stops the file
-            // helper, so only do it when the phone is not reachable over WiFi yet.
-            report("Checking for an existing wireless connection...");
+            // Probe the phone a few times: a phone that just joined WiFi or is waking
+            // up can take a moment to answer.
+            auto probeWifi = [&](int attempts) {
+                auto state = TcpProbeResult::NoResponse;
+                for (int attempt = 0; attempt < attempts; ++attempt) {
+                    if (attempt) std::this_thread::sleep_for(std::chrono::seconds(1));
+                    state = probeTcpEndpointState(ip, 5555, 3000);
+                    if (state != TcpProbeResult::NoResponse) break;
+                }
+                return state;
+            };
+
+            report("Checking that this PC can reach your phone over WiFi...");
+            auto reach = probeWifi(3);
+            LOG_INFO("WiFi", "Setup probe " + wifiSerial + ": " +
+                (reach == TcpProbeResult::Open ? "open" : reach == TcpProbeResult::Refused ? "refused" : "no response"));
+            // Switching ADB to TCP mode restarts it on the phone and drops the USB
+            // session, so never do it when the phone cannot be reached over WiFi.
+            if (reach == TcpProbeResult::NoResponse) {
+                report(unreachable, true, false);
+                return;
+            }
+
             std::string result;
-            bool connected = connectWifi(result);
+            bool connected = false;
             bool restartedAdb = false;
+            if (reach == TcpProbeResult::Open) {
+                report("Checking for an existing wireless connection...");
+                connected = connectWifi(result);
+            }
             if (!connected) {
                 report("Enabling wireless access on your phone...");
                 m_device.runAdbCommand("-s " + serial + " tcpip 5555");
                 restartedAdb = true;
                 report("Connecting to your phone over WiFi...");
-                for (int attempt = 0; attempt < 3 && !connected; ++attempt) {
-                    std::this_thread::sleep_for(std::chrono::seconds(2));
-                    connected = connectWifi(result);
+                // Wait for ADB on the phone to come back and listen on the network.
+                auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+                do {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                    reach = probeTcpEndpointState(ip, 5555, 3000);
+                } while (reach != TcpProbeResult::Open && std::chrono::steady_clock::now() < deadline);
+                LOG_INFO("WiFi", std::string("Probe after tcpip: ") +
+                    (reach == TcpProbeResult::Open ? "open" : reach == TcpProbeResult::Refused ? "refused" : "no response"));
+                if (reach == TcpProbeResult::Open) {
+                    for (int attempt = 0; attempt < 2 && !connected; ++attempt) {
+                        if (attempt) std::this_thread::sleep_for(std::chrono::seconds(2));
+                        connected = connectWifi(result);
+                    }
+                } else if (reach == TcpProbeResult::NoResponse) {
+                    result = unreachable;
+                } else {
+                    result = "Wireless ADB did not start on your phone. Unplug and reconnect the cable, then try again.";
                 }
             }
             if (!connected) {
@@ -9561,135 +9307,6 @@ void App::renderCloseConfirmDialog() {
     }
 }
 
-void App::renderPreferencesWindow() {
-    ImGui::SetNextWindowSize(ImVec2(450, 0), ImGuiCond_Appearing);
-    ImVec2 center = ImGui::GetMainViewport()->GetCenter();
-    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-
-    if (!ImGui::Begin("Preferences", &m_showPreferences, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) {
-        ImGui::End();
-        return;
-    }
-
-    bool changed = false;
-
-    // --- ADB ---
-    ImGui::TextColored(ImVec4(0.45f,0.70f,1,1), "ADB");
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    if (ui::checkbox("Restart ADB daemon on app launch", &m_prefs.restartAdbOnLaunch))
-        changed = true;
-    ImGui::TextDisabled("  Kills and restarts ADB when the app starts.");
-    ImGui::TextDisabled("  Useful if ADB is in a bad state, but disrupts");
-    ImGui::TextDisabled("  other ADB clients (Android Studio, scrcpy, etc.).");
-
-    ImGui::Spacing();
-
-    if (ui::checkbox("Kill ADB server when app closes", &m_prefs.killAdbOnClose))
-        changed = true;
-    ImGui::TextDisabled("  Stops the ADB daemon when exiting the app.");
-    ImGui::TextDisabled("  Disable if you want ADB to stay running for");
-    ImGui::TextDisabled("  other tools (Android Studio, scrcpy, etc.).");
-
-    ImGui::Spacing();
-    ImGui::Spacing();
-
-    // --- General ---
-    ImGui::TextColored(ImVec4(0.45f,0.70f,1,1), "General");
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    if (ui::checkbox("Ask for confirmation before closing", &m_prefs.confirmOnClose))
-        changed = true;
-    ImGui::TextDisabled("  Shows a Yes/No dialog when pressing the X button.");
-    ImGui::TextDisabled("  When disabled, closing minimizes to the system tray.");
-
-    ImGui::Spacing();
-    ImGui::Spacing();
-
-    // --- Transfer ---
-    ImGui::TextColored(ImVec4(0.45f,0.70f,1,1), "Transfer");
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    if (ui::checkbox("Verify file integrity (CRC32) after transfer", &m_prefs.enableCrcVerification))
-        changed = true;
-    ImGui::TextDisabled("  Computes CRC32 on both sides after each file");
-    ImGui::TextDisabled("  transfer to ensure data integrity.");
-
-    ImGui::Spacing();
-
-    ImGui::TextWrapped("Finished transfers clear automatically. Transfer details stay open while you review them.");
-    ImGui::TextDisabled("Transfer results remain in the activity log (F12).");
-
-    ImGui::Spacing();
-    ImGui::TextColored(ImVec4(1,0.85f,0.4f,1), "Transfer Channels");
-    ImGui::Spacing();
-
-    auto drawPipeSelector = [&](const char* label, const char* id, int& value) -> bool {
-        bool changed = false;
-        const float s = ui::scale();
-        // Label column fits the longest label so the buttons never overlap it.
-        const float labelColumn = std::max(ImGui::CalcTextSize("Default USB pipes").x,
-            ImGui::CalcTextSize("Default WiFi pipes").x) + 16 * s;
-        const float rowStart = ImGui::GetCursorPosX();
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted(label);
-        ImGui::SameLine(rowStart + labelColumn);
-        for (int pipes = 1; pipes <= 4; pipes++) {
-            if (pipes > 1) ImGui::SameLine(0, 6 * s);
-            bool selected = (value == pipes);
-            std::string btn = "x" + std::to_string(pipes) + "##" + id + std::to_string(pipes);
-            if (modernButton(btn.c_str(), ImVec2(std::max(44.0f * s, ImGui::CalcTextSize("x4").x + 24 * s), 0.0f),
-                    selected ? ButtonTone::Primary : ButtonTone::Secondary) && value != pipes) {
-                value = pipes;
-                changed = true;
-            }
-        }
-        return changed;
-    };
-
-    {
-        if (drawPipeSelector("Default USB pipes", "usbpref", m_prefs.usbPipeCount))
-            changed = true;
-        ImGui::TextDisabled("  Default for devices without their own saved pipe setting. Range: 1 to 4.");
-        ImGui::TextDisabled("  Best for USB 3.x. Use lower values if a device becomes unstable.");
-    }
-
-    ImGui::Spacing();
-
-    {
-        if (drawPipeSelector("Default WiFi pipes", "wifipref", m_prefs.wifiPipeCount))
-            changed = true;
-        ImGui::TextDisabled("  Default for devices without their own saved pipe setting. Range: 1 to 4.");
-        ImGui::TextDisabled("  Best for fast WiFi (WiFi 6/7). Use lower values if a device becomes unstable.");
-    }
-
-    ImGui::Spacing();
-    ImGui::TextDisabled("  Per-device settings are available from the device bar and apply on next device connect.");
-    ImGui::TextDisabled("  USB + WiFi can use up to 8 parallel channels.");
-
-    ImGui::Spacing();
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    if (changed) {
-        m_prefs.save();
-        m_statusMessage = "Preferences saved";
-        m_statusTime = std::chrono::steady_clock::now();
-    }
-
-    float bw = 120.0f;
-    ImGui::SetCursorPosX((ImGui::GetWindowWidth() - bw) * 0.5f);
-    if (modernButton("Close", ImVec2(bw, 0))) {
-        m_showPreferences = false;
-    }
-
-    ImGui::End();
-}
-
 void App::renderNicConfigWindow() {
     float minW = 580.0f * (m_systemDpiScale * m_theme.userScale);
     ImGui::SetNextWindowSizeConstraints(ImVec2(minW, 0), ImVec2(FLT_MAX, FLT_MAX));
@@ -9982,297 +9599,6 @@ void App::applyScale(float newScale) {
     }
 }
 
-void App::renderThemeWindow() {
-    // After a scale change, force re-center and re-size so the window doesn't end up off-screen
-    ImGuiCond posCond = ImGuiCond_Appearing;
-    ImGuiCond sizeCond = ImGuiCond_FirstUseEver;
-    if (m_themeNeedsReposition) {
-        posCond = ImGuiCond_Always;
-        sizeCond = ImGuiCond_Always;
-        m_themeNeedsReposition = false;
-    }
-    ImVec2 center = ImGui::GetMainViewport()->GetCenter();
-    ImVec2 vpSize = ImGui::GetMainViewport()->Size;
-    float winH = std::min(720.0f * ui::scale(), vpSize.y * 0.85f);
-    float winW = std::min(std::max(560.0f * ui::scale(), 380.0f * ui::textScale()), vpSize.x * 0.9f);
-    ImGui::SetNextWindowSize(ImVec2(winW, winH), sizeCond);
-    ImGui::SetNextWindowSizeConstraints(ImVec2(std::min(400.0f * ui::scale(), vpSize.x * 0.9f),
-        std::min(300.0f * ui::scale(), vpSize.y * 0.9f)), ImVec2(vpSize.x * 0.9f, vpSize.y * 0.9f));
-    ImGui::SetNextWindowPos(center, posCond, ImVec2(0.5f, 0.5f));
-
-    if (!ImGui::Begin("Appearance", &m_showThemeWindow, ImGuiWindowFlags_NoCollapse)) {
-        ImGui::End();
-        return;
-    }
-
-    bool changed = false;
-
-    ImGui::TextColored(m_theme.gradientPrimary, "Visual Theme");
-    ImGui::Separator();
-    ImGui::Spacing();
-    const char* themeModes[] = { "Follow Windows", "Dark", "Light" };
-    ImGui::SetNextItemWidth(210.0f);
-    if (ui::combo("Theme Mode", &m_theme.mode, themeModes, 3)) {
-        m_theme.customColors = false;
-        m_pendingScale = m_theme.userScale;
-        changed = true;
-    }
-    ImGui::TextDisabled(m_theme.mode == 0
-        ? (m_resolvedLightTheme ? "Following Windows, light mode is active" : "Following Windows, dark mode is active")
-        : (m_theme.mode == 1 ? "Dark mode is always active" : "Light mode is always active"));
-
-    ImGui::SetNextItemWidth(210.0f);
-    if (ImGui::ColorEdit3("Primary Accent", &m_theme.gradientPrimary.x,
-            ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_PickerHueWheel))
-        changed = true;
-    if (ImGui::IsItemDeactivatedAfterEdit()) m_pendingScale = m_theme.userScale;
-    ImGui::SetNextItemWidth(210.0f);
-    if (ImGui::ColorEdit3("Secondary Accent", &m_theme.gradientSecondary.x,
-            ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_PickerHueWheel))
-        changed = true;
-    if (ImGui::IsItemDeactivatedAfterEdit()) m_pendingScale = m_theme.userScale;
-    int gradientPercent = (int)std::round(m_theme.gradientStrength * 100.0f);
-    ImGui::SetNextItemWidth(210.0f);
-    if (ImGui::SliderInt("Gradient Intensity", &gradientPercent, 0, 100, "%d%%")) {
-        m_theme.gradientStrength = gradientPercent / 100.0f;
-        changed = true;
-    }
-    if (ImGui::IsItemDeactivatedAfterEdit()) m_pendingScale = m_theme.userScale;
-    if (modernButton("Reset Accents")) {
-        m_theme.gradientPrimary = ImVec4(0.20f, 0.58f, 1.00f, 1.00f);
-        m_theme.gradientSecondary = ImVec4(0.48f, 0.26f, 0.92f, 1.00f);
-        m_theme.gradientStrength = 0.72f;
-        m_pendingScale = m_theme.userScale;
-        changed = true;
-    }
-
-    ImGui::BeginChild("##GradientPreview", ImVec2(0, ImGui::GetTextLineHeight() + 36.0f), ImGuiChildFlags_Borders);
-    ImVec2 previewMin = ImGui::GetWindowPos();
-    ImVec2 previewMax(previewMin.x + ImGui::GetWindowSize().x, previewMin.y + ImGui::GetWindowSize().y);
-    ImDrawList* previewDraw = ImGui::GetWindowDrawList();
-    ImVec4 previewBase = m_resolvedLightTheme ? ImVec4(0.94f, 0.96f, 0.99f, 1.0f)
-        : ImVec4(0.025f, 0.032f, 0.050f, 1.0f);
-    auto previewTint = [&](const ImVec4& accent) {
-        float amount = (m_resolvedLightTheme ? 0.12f : 0.23f) * m_theme.gradientStrength;
-        return ImVec4(previewBase.x + (accent.x - previewBase.x) * amount,
-            previewBase.y + (accent.y - previewBase.y) * amount,
-            previewBase.z + (accent.z - previewBase.z) * amount, 1.0f);
-    };
-    ImVec4 previewLeft = previewTint(m_theme.gradientPrimary);
-    ImVec4 previewRight = previewTint(m_theme.gradientSecondary);
-    previewDraw->AddRectFilledMultiColor(previewMin, previewMax,
-        ImGui::ColorConvertFloat4ToU32(previewLeft), ImGui::ColorConvertFloat4ToU32(previewRight),
-        ImGui::ColorConvertFloat4ToU32(previewRight), ImGui::ColorConvertFloat4ToU32(previewLeft));
-    previewDraw->AddText(ImVec2(previewMin.x + 14.0f, previewMin.y + 18.0f),
-        ImGui::GetColorU32(ImGuiCol_Text), "Live gradient preview");
-    ImGui::EndChild();
-
-    ImGui::Spacing();
-    ImGui::Spacing();
-
-    ImGui::TextColored(m_theme.gradientPrimary, "Font Size");
-    ImGui::Separator();
-    ImGui::TextWrapped("Adjust text separately from app scaling. Rows and controls make room for larger text.");
-    if (m_fontScalePreview < 0) m_fontScalePreview = m_theme.fontScale;
-    int fontStep = std::clamp((int)std::round((m_fontScalePreview * 100.0f - 75.0f) / 5.0f), 0, 25);
-    char fontLabel[16];
-    snprintf(fontLabel, sizeof(fontLabel), "%d%%%%", fontStep * 5 + 75);
-    ImGui::SetNextItemWidth(-1);
-    if (ImGui::SliderInt("##FontSize", &fontStep, 0, 25, fontLabel, ImGuiSliderFlags_NoInput))
-        m_fontScalePreview = (fontStep * 5 + 75) / 100.0f;
-    bool fontChanged = std::abs(m_fontScalePreview - m_theme.fontScale) > 0.001f;
-    ImGui::BeginDisabled(!fontChanged);
-    if (modernButton("Apply font size")) {
-        m_theme.fontScale = m_fontScalePreview;
-        m_pendingScale = m_theme.userScale;
-        m_themeNeedsReposition = true;
-        changed = true;
-    }
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    if (modernButton("Reset##fontSize")) {
-        m_fontScalePreview = m_theme.fontScale = 1.0f;
-        m_pendingScale = m_theme.userScale;
-        m_themeNeedsReposition = true;
-        changed = true;
-    }
-    ImGui::TextDisabled("Current font size: %.0f%%", m_theme.fontScale * 100.0f);
-    ImGui::Spacing();
-    ImGui::Spacing();
-
-    // --- UI Scale ---
-    ImGui::TextColored(m_theme.gradientPrimary, "UI Scale");
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    ImGui::TextDisabled("System DPI: %.0f%%", m_systemDpiScale * 100.0f);
-
-    if (m_scalePreview < 0) m_scalePreview = m_theme.userScale;
-
-    // Discrete 5% steps: index 0=50%, 1=55%, ..., 50=300%
-    int step = ((int)(m_scalePreview * 100.0f + 0.5f) - 50) / 5;
-    if (step < 0) step = 0; if (step > 50) step = 50;
-    ImGui::TextUnformatted("App Scale");
-    ImGui::SetNextItemWidth(-1);
-    char stepLabel[16]; snprintf(stepLabel, sizeof(stepLabel), "%d%%%%", step * 5 + 50);
-    if (ImGui::SliderInt("##AppScale", &step, 0, 50, stepLabel, ImGuiSliderFlags_NoInput)) {
-        m_scalePreview = (step * 5 + 50) / 100.0f;
-    }
-
-    int scalePct = step * 5 + 50;
-    int currentPct = ((int)(m_theme.userScale * 100.0f + 0.5f) / 5) * 5;
-    bool scaleChanged = (scalePct != currentPct);
-
-    if (scaleChanged) {
-        if (modernButton("Apply", ImVec2(0, 0), ButtonTone::Primary)) {
-            m_pendingScale = m_scalePreview;
-            m_themeNeedsReposition = true;
-            changed = true;
-        }
-        ImGui::SameLine();
-    }
-    if (modernButton("Reset##scale")) {
-        m_scalePreview = 1.0f;
-        if (m_theme.userScale != 1.0f) {
-            m_pendingScale = 1.0f;
-            m_themeNeedsReposition = true;
-            changed = true;
-        }
-    }
-    ImGui::TextDisabled("  Current: %.0f%%  %s", m_systemDpiScale * m_theme.userScale * 100.0f,
-                        scaleChanged ? "(unsaved)" : "");
-
-    ImGui::Spacing();
-    ImGui::Spacing();
-
-    // --- Colors ---
-    ImGui::TextColored(m_theme.gradientSecondary, "Colors");
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    if (!m_theme.customColors) {
-        ImGui::TextDisabled("Using the modern adaptive design system.");
-        ImGui::Spacing();
-        if (modernButton("Customize Colors")) {
-            // Copy current colors into theme for editing
-            ImVec4* c = ImGui::GetStyle().Colors;
-            for (int i = 0; i < ImGuiCol_COUNT; i++)
-                m_theme.colors[i] = c[i];
-            m_theme.customColors = true;
-            changed = true;
-        }
-    } else {
-        if (modernButton("Reset to Default Theme")) {
-            m_theme.customColors = false;
-            setupStyle();
-            // Re-apply scale
-            ImGui::GetStyle().ScaleAllSizes(m_systemDpiScale * m_theme.userScale);
-            if (ImGui::GetStyle().WindowMinSize.x < 1.0f) ImGui::GetStyle().WindowMinSize.x = 1.0f;
-            if (ImGui::GetStyle().WindowMinSize.y < 1.0f) ImGui::GetStyle().WindowMinSize.y = 1.0f;
-            changed = true;
-        }
-
-        ImGui::Spacing();
-
-        // Color editor — grouped by category
-        ImVec4* c = ImGui::GetStyle().Colors;
-
-        struct ColorGroup {
-            const char* name;
-            std::vector<std::pair<int, const char*>> entries;
-        };
-
-        ColorGroup groups[] = {
-            {"Backgrounds", {
-                {ImGuiCol_WindowBg, "Window"},
-                {ImGuiCol_ChildBg, "Child"},
-                {ImGuiCol_PopupBg, "Popup"},
-                {ImGuiCol_MenuBarBg, "Menu Bar"},
-            }},
-            {"Text", {
-                {ImGuiCol_Text, "Text"},
-                {ImGuiCol_TextDisabled, "Text Disabled"},
-                {ImGuiCol_TextSelectedBg, "Text Selection"},
-            }},
-            {"Borders", {
-                {ImGuiCol_Border, "Border"},
-                {ImGuiCol_Separator, "Separator"},
-                {ImGuiCol_SeparatorHovered, "Separator Hovered"},
-                {ImGuiCol_SeparatorActive, "Separator Active"},
-            }},
-            {"Buttons", {
-                {ImGuiCol_Button, "Button"},
-                {ImGuiCol_ButtonHovered, "Button Hovered"},
-                {ImGuiCol_ButtonActive, "Button Active"},
-            }},
-            {"Frames (Inputs)", {
-                {ImGuiCol_FrameBg, "Frame"},
-                {ImGuiCol_FrameBgHovered, "Frame Hovered"},
-                {ImGuiCol_FrameBgActive, "Frame Active"},
-            }},
-            {"Headers (Rows)", {
-                {ImGuiCol_Header, "Header"},
-                {ImGuiCol_HeaderHovered, "Header Hovered"},
-                {ImGuiCol_HeaderActive, "Header Active"},
-            }},
-            {"Tabs", {
-                {ImGuiCol_Tab, "Tab"},
-                {ImGuiCol_TabHovered, "Tab Hovered"},
-                {ImGuiCol_TabSelected, "Tab Selected"},
-            }},
-            {"Title Bar", {
-                {ImGuiCol_TitleBg, "Title"},
-                {ImGuiCol_TitleBgActive, "Title Active"},
-            }},
-            {"Scrollbar", {
-                {ImGuiCol_ScrollbarBg, "Background"},
-                {ImGuiCol_ScrollbarGrab, "Grab"},
-                {ImGuiCol_ScrollbarGrabHovered, "Grab Hovered"},
-                {ImGuiCol_ScrollbarGrabActive, "Grab Active"},
-            }},
-            {"Tables", {
-                {ImGuiCol_TableHeaderBg, "Header"},
-                {ImGuiCol_TableBorderStrong, "Border Strong"},
-                {ImGuiCol_TableBorderLight, "Border Light"},
-                {ImGuiCol_TableRowBg, "Row"},
-                {ImGuiCol_TableRowBgAlt, "Row Alt"},
-            }},
-            {"Accents", {
-                {ImGuiCol_CheckMark, "Check Mark"},
-                {ImGuiCol_SliderGrab, "Slider"},
-                {ImGuiCol_SliderGrabActive, "Slider Active"},
-                {ImGuiCol_NavHighlight, "Nav Highlight"},
-                {ImGuiCol_ResizeGrip, "Resize Grip"},
-                {ImGuiCol_ResizeGripHovered, "Resize Grip Hovered"},
-                {ImGuiCol_ResizeGripActive, "Resize Grip Active"},
-            }},
-        };
-
-        ImGui::BeginChild("##ColorEditor", ImVec2(0, -40), ImGuiChildFlags_Border);
-        for (auto& group : groups) {
-            if (ImGui::TreeNode(group.name)) {
-                for (auto& [idx, label] : group.entries) {
-                    if (ImGui::ColorEdit4(label, &c[idx].x,
-                            ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_AlphaPreviewHalf)) {
-                        m_theme.colors[idx] = c[idx];
-                        changed = true;
-                    }
-                }
-                ImGui::TreePop();
-            }
-        }
-        ImGui::EndChild();
-    }
-
-    ImGui::Spacing();
-
-    if (changed) {
-        m_theme.save();
-    }
-
-    ImGui::End();
-}
-
 void App::renderDebugWindow() {
     const float s=ui::scale();
     auto* viewport=ImGui::GetMainViewport();
@@ -10382,42 +9708,60 @@ void App::renderStatusBar() {
         draw->AddCircleFilled(ImVec2(x0+4*s,centerY),7*s,ImGui::GetColorU32(halo));
     }
     draw->AddCircleFilled(ImVec2(x0+4*s,centerY),3.5f*s,ImGui::GetColorU32(dot));
-    struct Key{const char* key;const char* label;};
-    const Key keys[]={{"F5","Refresh"},{"F2","Rename"},{"Ctrl+L","Folder path"},{"F12","Activity log"}};
-    float keysWidth=0;
-    for(const auto& key:keys) keysWidth+=ImGui::CalcTextSize(key.key).x+14*s+6*s+ImGui::CalcTextSize(key.label).x+18*s;
-    const bool showKeys=ImGui::GetContentRegionAvail().x>keysWidth+260*s;
-    const float messageWidth=ImGui::GetContentRegionAvail().x-16*s-(showKeys?keysWidth:0);
-    ui::drawTextClipped(ImVec2(x0+16*s,centerY-ImGui::GetTextLineHeight()*0.5f),message,messageWidth,
-        ImGui::GetColorU32(problem?theme.red:ImGui::GetStyleColorVec4(ImGuiCol_Text)));
-    if(showKeys) {
-        float x=barPos.x+barWidth-28*s-keysWidth+18*s;
-        for(const auto& key:keys) {
-            const ImVec2 keySize=ImGui::CalcTextSize(key.key);
-            const ImVec2 capMin(x,centerY-keySize.y*0.5f-3*s), capMax(x+keySize.x+14*s,centerY+keySize.y*0.5f+3*s);
-            draw->AddRectFilled(ImVec2(capMin.x,capMin.y+2*s),ImVec2(capMax.x,capMax.y+2*s),ImGui::GetColorU32(ImGuiCol_Border),5*s);
-            draw->AddRectFilled(capMin,capMax,ImGui::GetColorU32(ImGuiCol_Button),5*s);
-            draw->AddRect(capMin,capMax,ImGui::GetColorU32(ImGuiCol_Border),5*s);
-            draw->AddText(ImVec2(capMin.x+7*s,centerY-keySize.y*0.5f),ImGui::GetColorU32(ImGuiCol_Text),key.key);
-            x=capMax.x+6*s;
-            draw->AddText(ImVec2(x,centerY-ImGui::GetTextLineHeight()*0.5f),ImGui::GetColorU32(ImGuiCol_TextDisabled),key.label);
-            x+=ImGui::CalcTextSize(key.label).x+18*s;
+    // Collapsed transfer panel: show a summary that reopens it.
+    std::string transferSummary;
+    float transferProgress=-1;
+    {
+        std::lock_guard<std::mutex> lock(m_batchMutex);
+        int active=0;
+        for(const auto& batch:m_batchQueue) {
+            const auto state=batch->state.load();
+            if(state==BatchState::Completed||state==BatchState::Failed||state==BatchState::Stopped) continue;
+            if(batch->waitingConflict) m_transferDockCollapsed=false;
+            if(++active==1) transferProgress=batch->totalProgress.load();
+        }
+        if(m_transferDockCollapsed&&!m_batchQueue.empty()) {
+            transferSummary=active==0?"Transfers finished":
+                (std::to_string(active)+(active==1?" transfer, ":" transfers, ")+std::to_string((int)std::round(std::clamp(transferProgress,0.0f,1.0f)*100))+"%");
         }
     }
+    float messageRight=barPos.x+barWidth-18*s;
+    if(!transferSummary.empty()) {
+        const float textW=ImGui::CalcTextSize(transferSummary.c_str()).x;
+        const float barW=80*s;
+        const float w=textW+barW+12*s+16*s;
+        const ImVec2 a(barPos.x+barWidth-18*s-w,barPos.y+3*s);
+        ImGui::SetCursorScreenPos(a);
+        if(ImGui::InvisibleButton("##ShowTransfers",ImVec2(w,barHeight-6*s))) m_transferDockCollapsed=false;
+        const bool hovered=ImGui::IsItemHovered();
+        if(hovered) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            draw->AddRectFilled(a,ImVec2(a.x+w,a.y+barHeight-6*s),ImGui::GetColorU32(ImGuiCol_ButtonHovered),4*s);
+        }
+        draw->AddText(ImVec2(a.x+8*s,centerY-ImGui::GetTextLineHeight()*0.5f),ImGui::GetColorU32(ImGuiCol_Text),transferSummary.c_str());
+        const float bx=a.x+8*s+textW+12*s;
+        draw->AddRectFilled(ImVec2(bx,centerY-2*s),ImVec2(bx+barW,centerY+2*s),ImGui::GetColorU32(ImGuiCol_FrameBgHovered),2*s);
+        if(transferProgress>0) draw->AddRectFilled(ImVec2(bx,centerY-2*s),ImVec2(bx+barW*std::clamp(transferProgress,0.0f,1.0f),centerY+2*s),
+            ImGui::GetColorU32(ImGuiCol_CheckMark),2*s);
+        messageRight=a.x-16*s;
+    }
+    ui::drawTextClipped(ImVec2(x0+16*s,centerY-ImGui::GetTextLineHeight()*0.5f),message,std::max(0.0f,messageRight-(x0+16*s)),
+        ImGui::GetColorU32(problem?theme.red:ImGui::GetStyleColorVec4(ImGuiCol_Text)));
     ImGui::Dummy(ImVec2(1,1));
     ImGui::EndChild();ImGui::PopStyleColor();ImGui::PopStyleVar(2);
 }
 
 void App::renderContextMenu(FilePanel& panel) {
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10*ui::scale(), 10*ui::scale()));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10*ui::scale(), 9*ui::scale()));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8*ui::scale(), 8*ui::scale()));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(12*ui::scale(), 8*ui::scale()));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(240*ui::scale(), 0), ImVec2(420*ui::scale(), FLT_MAX));
     if (ImGui::BeginPopup("##FileContextMenu")) {
         if (m_contextPanel == &panel && panel.validIndex(m_contextIndex)) {
             std::string name = panel.entryName(m_contextIndex);
-            ImGui::TextDisabled("%s", name.c_str());
+            ui::textClipped(name, std::min(ImGui::CalcTextSize(name.c_str()).x, 380 * ui::scale()), ImGui::GetColorU32(ImGuiCol_TextDisabled));
             ImGui::Separator();
-            if (ImGui::MenuItem("Open / Navigate")) {
-                if (panel.entryIsDir(m_contextIndex)) {
+            if (panel.entryIsDir(m_contextIndex) && ImGui::MenuItem("Open", "Enter")) {
+                {
                     std::string sep = panel.isAndroid ? "/" : "\\";
                     std::string np = panel.currentPath;
                     appendPathSeparator(np, sep[0]); np += name;
@@ -10425,7 +9769,7 @@ void App::renderContextMenu(FilePanel& panel) {
                 }
             }
             if (!panel.isAndroid && !panel.entryIsDir(m_contextIndex)) {
-                if (ImGui::MenuItem("Open with Default App")) {
+                if (ImGui::MenuItem("Open", "Enter")) {
                     std::string fp = panel.currentPath;
                     appendPathSeparator(fp, '\\'); fp += name;
                     ShellExecuteA(nullptr, "open", fp.c_str(), nullptr, nullptr, SW_SHOW);
@@ -10461,27 +9805,32 @@ void App::renderContextMenu(FilePanel& panel) {
                 m_clipboardCut = true;
             }
             if (!m_clipboardPaths.empty()) {
-                const char* pasteLabel = m_clipboardCut ? "Move Here" : "Paste";
+                const char* pasteLabel = m_clipboardCut ? "Move here" : "Paste";
                 if (ImGui::MenuItem(pasteLabel, "Ctrl+V")) {
                     performClipboardPaste(panel);
                 }
             }
             ImGui::Separator();
-            if (ImGui::MenuItem("Copy to Other Panel")) {
-                if (&panel == &m_leftPanel) startTransfer(false); else startTransfer(true);
+            {
+                FilePanel& other = &panel == &m_leftPanel ? m_rightPanel : m_leftPanel;
+                const std::string copyLabel = "Copy to " + panelDisplayName(other);
+                if (ImGui::MenuItem(copyLabel.c_str(), panel.isAndroid ? "F7" : "F6")) {
+                    if (&panel == &m_leftPanel) startTransfer(false); else startTransfer(true);
+                }
             }
             ImGui::Separator();
-            if (ImGui::MenuItem("Rename...")) { strcpy_s(m_renameBuf, name.c_str()); m_showRenamePopup = true; }
+            if (ImGui::MenuItem("Rename", "F2")) { strcpy_s(m_renameBuf, name.c_str()); m_showRenamePopup = true; }
             if (ImGui::MenuItem("Delete", "Del")) {
                 m_deletePermanent = ImGui::GetIO().KeyShift;
                 m_showDeleteConfirm = true;
             }
-            if (ImGui::MenuItem("Delete Permanently", "Shift+Del")) {
+            if (ImGui::MenuItem("Delete permanently", "Shift+Del")) {
                 m_deletePermanent = true;
                 m_showDeleteConfirm = true;
             }
             ImGui::Separator();
-            if (ImGui::MenuItem("New Folder...")) {
+            if (ImGui::MenuItem("Details")) { m_lastFocusedPanel = &panel; m_workspaceDrawer = 1; }
+            if (ImGui::MenuItem("New folder")) {
                 memset(m_newFolderName, 0, sizeof(m_newFolderName));
                 m_contextPanel = &panel; m_showNewFolderPopup = true;
             }
@@ -11144,6 +10493,119 @@ void App::navigateUp(FilePanel& panel) {
         navigateToDirectory(panel, parent);
 }
 
+// Android forgets the ADB network port on every reboot. Set it back to 5555 as soon
+// as a phone shows up over USB, so saved WiFi connections can reconnect on their own.
+// Returns true when ADB was restarted on a phone.
+bool App::ensureUsbTcpipPorts(const std::vector<DeviceInfo>& adbDevices) {
+    std::unordered_set<std::string> attached;
+    for (const auto& device : adbDevices)
+        if (device.state == "device") attached.insert(device.serial);
+    // A phone that leaves (reboot, unplug) is checked again when it comes back.
+    for (auto it = m_tcpipPortChecked.begin(); it != m_tcpipPortChecked.end();)
+        it = attached.count(*it) ? std::next(it) : m_tcpipPortChecked.erase(it);
+
+    bool batchActive = false;
+    {
+        std::lock_guard<std::mutex> lk(m_batchMutex);
+        for (auto& batch : m_batchQueue) {
+            auto state = batch->state.load();
+            if (state == BatchState::Preparing || state == BatchState::Running || state == BatchState::Paused ||
+                state == BatchState::Queued || state == BatchState::Verifying) { batchActive = true; break; }
+        }
+    }
+    // Never restart ADB under a running transfer: skip the phones that appeared meanwhile.
+    if (batchActive) {
+        m_tcpipPortChecked.insert(attached.begin(), attached.end());
+        return false;
+    }
+
+    bool restarted = false;
+    const auto now = std::chrono::steady_clock::now();
+    auto hasSavedWifi = [&](const std::string& serial) {
+        for (const auto& saved : m_prefs.savedWifiDevices)
+            if (saved.serial == serial && saved.autoConnect && !saved.wirelessDebugging && m_prefs.wifiAutoConnect)
+                return true;
+        return false;
+    };
+    for (const auto& serial : attached) {
+        if (m_tcpipPortChecked.count(serial) || isWifiSerial(serial) || companion::isSerial(serial) ||
+            serial.starts_with("emulator-")) continue;
+        // Only a phone that just (re)appeared over USB gets here, and its old USB
+        // session is gone with the previous connection, so restarting ADB is safe.
+        m_tcpipPortChecked.insert(serial);
+
+        auto port = m_device.runAdbCommandResult("-s " + serial + " shell getprop service.adb.tcp.port", 5000);
+        if (!port.succeeded()) continue;
+        std::string value = port.standardOutput;
+        while (!value.empty() && (value.back() == '\r' || value.back() == '\n' || value.back() == ' ')) value.pop_back();
+        if (hasSavedWifi(serial)) m_pendingWifiReconnect[serial] = now + std::chrono::seconds(30);
+        if (value == "5555") {
+            m_tcpipPortAttempted.erase(serial);
+            continue;
+        }
+        // Never loop on a phone that refuses to keep the port.
+        auto attempted = m_tcpipPortAttempted.find(serial);
+        if (attempted != m_tcpipPortAttempted.end() && now - attempted->second < std::chrono::minutes(5)) continue;
+        m_tcpipPortAttempted[serial] = now;
+
+        LOG_INFO("WiFi", "Setting ADB network port 5555 on " + serial + " (was '" + value + "')");
+        auto result = m_device.runAdbCommandResult("-s " + serial + " tcpip 5555", 5000);
+        if (result.succeeded()) restarted = true;
+    }
+    if (restarted) {
+        m_statusMessage = "Enabled wireless ADB on port 5555";
+        m_statusTime = std::chrono::steady_clock::now();
+        return true;
+    }
+    reconnectSavedWifiForUsb(adbDevices);
+    return false;
+}
+
+// Brings back the saved WiFi connection of a phone that just showed up over USB.
+// The WiFi address is read over USB first, so a new address from the router is saved too.
+void App::reconnectSavedWifiForUsb(const std::vector<DeviceInfo>& adbDevices) {
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = m_pendingWifiReconnect.begin(); it != m_pendingWifiReconnect.end();) {
+        const std::string serial = it->first;
+        bool usbOnline = false;
+        for (const auto& device : adbDevices)
+            if (device.serial == serial && device.state == "device") usbOnline = true;
+        auto saved = std::find_if(m_prefs.savedWifiDevices.begin(), m_prefs.savedWifiDevices.end(),
+            [&](const auto& device) { return device.serial == serial; });
+        if (now > it->second || saved == m_prefs.savedWifiDevices.end()) { it = m_pendingWifiReconnect.erase(it); continue; }
+        if (!usbOnline) { ++it; continue; }
+
+        auto wlan = m_device.runAdbCommandResult("-s " + serial + " shell \"ip -4 addr show wlan0 2>/dev/null\"", 5000);
+        std::string ip;
+        auto inet = wlan.standardOutput.find("inet ");
+        if (wlan.succeeded() && inet != std::string::npos) {
+            auto slash = wlan.standardOutput.find('/', inet + 5);
+            if (slash != std::string::npos) ip = wlan.standardOutput.substr(inet + 5, slash - inet - 5);
+        }
+        if (ip.empty()) { ++it; continue; } // WiFi not up yet
+        if (ip != saved->wifiIp) {
+            LOG_INFO("WiFi", "Saved WiFi address of " + serial + " changed from " + saved->wifiIp + " to " + ip);
+            saved->wifiIp = ip;
+            m_prefs.save();
+        }
+        const std::string address = ip + ":" + std::to_string(saved->port);
+        bool listed = false;
+        for (const auto& device : adbDevices)
+            if (device.serial == address && device.state == "device") listed = true;
+        if (listed) { it = m_pendingWifiReconnect.erase(it); continue; }
+        if (probeTcpEndpointState(ip, saved->port, 3000) != TcpProbeResult::Open) { ++it; continue; }
+        std::string result = m_device.runAdbCommand("connect " + address, 25000);
+        if (result.find("connected") != std::string::npos && result.find("failed") == std::string::npos) {
+            LOG_INFO("WiFi", "Saved WiFi connection restored over USB: " + address);
+            m_statusMessage = "WiFi reconnected: " + ip;
+            m_statusTime = std::chrono::steady_clock::now();
+            it = m_pendingWifiReconnect.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void App::devicePollLoop() {
     // Find ADB and clean start on background thread
     std::unique_lock<std::mutex> deviceWork(m_deviceWorkMutex);
@@ -11193,6 +10655,9 @@ void App::devicePollLoop() {
     auto processDeviceUpdate = [&](const std::vector<DeviceInfo>& adbDevices) {
         std::lock_guard<std::mutex> deviceUpdate(m_deviceWorkMutex);
         if (m_shutdownPoll) return;
+        // The phone's USB connection drops for a moment while ADB restarts in TCP
+        // mode; the next device update picks it up again.
+        if (ensureUsbTcpipPorts(adbDevices)) return;
         m_pollBusy = true;
         lastAdbDevices = adbDevices;
         companionGeneration = companion::generation();
@@ -11714,6 +11179,7 @@ void App::devicePollLoop() {
                         sessionDevices = m_devices;
                     }
                     maintainDeviceSessions(sessionDevices);
+                    if (!m_pendingWifiReconnect.empty() && !isBatchActive()) reconnectSavedWifiForUsb(sessionDevices);
                     if (!curSerial.empty() && !m_device.isServerRunning() && !isBatchActive() && !m_wifiTransitionActive) {
                         if (!isBatchActive()) {
                             LOG_INFO("Poll", "Device present but server not running - retrying");

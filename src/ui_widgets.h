@@ -12,7 +12,7 @@ namespace ui {
 enum class Icon { None, Folder, File, Image, Video, Music, Archive, Apps, Phone, Computer,
     Back, Forward, Up, Down, Refresh, Search, Star, Copy, Move, Trash, Plus, Compare,
     Info, Settings, Transfer, Pause, Play, Close, More, Check, Usb, Wifi,
-    Link, Help, Gear, Wand, MoreVertical, Backup };
+    Link, Help, Gear, Wand, MoreVertical, Backup, Log, Shield, Pencil, Drive };
 enum class Appearance { Quiet, Secondary, Primary, Selected };
 
 inline ImFont* semiboldFont=nullptr;
@@ -113,6 +113,10 @@ inline void icon(Icon type, ImVec2 position, float size, ImU32 color) {
     case Icon::Backup:
         path({{5,3},{19,3},{22,16},{22,21},{2,21},{2,16},{5,3}},true);
         path({{2,15},{8,15},{10,18},{14,18},{16,15},{22,15}}); path({{7,7},{17,7}}); path({{6,11},{18,11}}); break;
+    case Icon::Log: rect(3,4,18,16); path({{7,9},{10,12},{7,15}}); path({{12,15},{17,15}}); break;
+    case Icon::Shield: path({{12,3},{19,6},{19,12},{17,17},{12,21},{7,17},{5,12},{5,6}},true); break;
+    case Icon::Pencil: path({{4,20},{4,16},{15,5},{19,9},{8,20}},true); path({{13,7},{17,11}}); break;
+    case Icon::Drive: rect(3,13,18,7); path({{5,13},{7,5},{17,5},{19,13}}); draw->AddCircleFilled(point(17,16.5f),unit,color); break;
     default: break;
     }
 }
@@ -196,7 +200,7 @@ inline bool button(const char* label, Icon glyph = Icon::None,
     const ImVec4 raised = style.Colors[ImGuiCol_Button];
     const ImVec4 border = style.Colors[ImGuiCol_Border];
     const bool light = brightness(style.Colors[ImGuiCol_WindowBg]) > 0.5f;
-    const float rounding = std::min(8.0f*s, size.y*0.5f);
+    const float rounding = std::min(6.0f*s, size.y*0.5f);
     ImVec4 text = style.Colors[ImGuiCol_Text];
     switch (appearance) {
     case Appearance::Quiet:
@@ -205,31 +209,21 @@ inline bool button(const char* label, Icon glyph = Icon::None,
             draw->AddRectFilled(min, max, ImGui::GetColorU32(held ? style.Colors[ImGuiCol_ButtonActive] : style.Colors[ImGuiCol_ButtonHovered]), rounding);
         break;
     case Appearance::Secondary: {
-        ImVec4 top = shade(raised, light ? 0.35f : 0.05f), bottom = shade(raised, light ? 0.0f : -0.12f);
-        if (hovered) { top = shade(top, 0.06f); bottom = shade(bottom, 0.05f); }
-        if (held) std::swap(top, bottom);
-        gradientRect(draw, min, max, top, bottom, rounding);
-        ImVec4 edge = hovered ? ImVec4(border.x + (accent.x - border.x) * 0.6f, border.y + (accent.y - border.y) * 0.6f,
-            border.z + (accent.z - border.z) * 0.6f, 1.0f) : border;
-        draw->AddRect(min, max, ImGui::GetColorU32(edge), rounding, 0, 1.0f);
+        const ImVec4 fill = held ? style.Colors[ImGuiCol_ButtonActive] : hovered ? style.Colors[ImGuiCol_ButtonHovered] : raised;
+        draw->AddRectFilled(min, max, ImGui::GetColorU32(fill), rounding);
+        draw->AddRect(min, max, ImGui::GetColorU32(border), rounding, 0, 1.0f);
         break;
     }
     case Appearance::Primary: {
-        ImVec4 top = shade(accent, 0.14f), bottom = shade(accent, -0.16f);
-        if (hovered) { top = shade(top, 0.08f); bottom = shade(bottom, 0.08f); }
-        if (held) std::swap(top, bottom);
-        ImVec4 glow = accent; glow.w = hovered ? 0.30f : 0.18f;
-        draw->AddRectFilled(ImVec2(min.x+2*s, min.y+3*s), ImVec2(max.x-2*s, max.y+3*s), ImGui::GetColorU32(glow), rounding);
-        gradientRect(draw, min, max, top, bottom, rounding);
-        ImVec4 edge = shade(accent, 0.30f); edge.w = 0.85f;
-        draw->AddRect(min, max, ImGui::GetColorU32(edge), rounding, 0, 1.0f);
-        text = brightness(accent) > 0.55f ? ImVec4(0.05f,0.08f,0.14f,1) : ImVec4(1,1,1,1);
+        ImVec4 fill = held ? shade(accent, -0.12f) : hovered ? shade(accent, 0.08f) : accent;
+        draw->AddRectFilled(min, max, ImGui::GetColorU32(fill), rounding);
+        text = brightness(accent) > 0.6f ? ImVec4(0.05f,0.08f,0.14f,1) : ImVec4(1,1,1,1);
         break;
     }
     case Appearance::Selected: {
-        ImVec4 top = accent, bottom = accent, edge = accent;
-        top.w = hovered ? 0.26f : 0.20f; bottom.w = hovered ? 0.16f : 0.11f; edge.w = 0.60f;
-        gradientRect(draw, min, max, top, bottom, rounding);
+        ImVec4 fill = accent, edge = accent;
+        fill.w = hovered ? 0.24f : 0.18f; edge.w = 0.55f;
+        draw->AddRectFilled(min, max, ImGui::GetColorU32(fill), rounding);
         draw->AddRect(min, max, ImGui::GetColorU32(edge), rounding, 0, 1.0f);
         text = light ? shade(accent, -0.45f) : shade(accent, 0.45f);
         break;

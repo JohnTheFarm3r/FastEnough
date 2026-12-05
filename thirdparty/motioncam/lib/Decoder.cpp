@@ -72,6 +72,81 @@ namespace motioncam {
             
             return true;
         }
+
+        // Unpacks an uncompressed Android camera buffer (RAW10, RAW12 or RAW16) into 16-bit pixels.
+        // Returns false if the buffer is too small for the given layout.
+        bool unpackUncompressed(uint16_t* dst, int width, int height,
+                                const uint8_t* src, size_t srcSize,
+                                const std::string& pixelFormat, size_t rowStride) {
+            if(width <= 0 || height <= 0)
+                return false;
+
+            const size_t w = static_cast<size_t>(width);
+            const size_t h = static_cast<size_t>(height);
+
+            int bits = 0;
+            if(pixelFormat == "raw10")
+                bits = 10;
+            else if(pixelFormat == "raw12")
+                bits = 12;
+            else if(pixelFormat == "raw16")
+                bits = 16;
+            else if(rowStride == 0) {
+                // Unknown format name, infer the packing from the buffer size
+                if(srcSize == w * h * 2)          bits = 16;
+                else if(srcSize == w * h * 3 / 2) bits = 12;
+                else if(srcSize == w * h * 5 / 4) bits = 10;
+            }
+            else {
+                if(rowStride >= w * 2)            bits = 16;
+                else if(rowStride >= w * 3 / 2)   bits = 12;
+                else if(rowStride >= w * 5 / 4)   bits = 10;
+            }
+
+            if(bits == 0)
+                return false;
+
+            const size_t packedRow = w * static_cast<size_t>(bits) / 8;
+            if(rowStride < packedRow)
+                rowStride = packedRow;
+            if(srcSize < rowStride * (h - 1) + packedRow)
+                return false;
+
+            for(size_t y = 0; y < h; y++) {
+                const uint8_t* s = src + y * rowStride;
+                uint16_t* d = dst + y * w;
+
+                if(bits == 16) {
+                    for(size_t x = 0; x < w; x++)
+                        d[x] = static_cast<uint16_t>(s[x*2] | (s[x*2 + 1] << 8));
+                }
+                else if(bits == 12) {
+                    // Two pixels in three bytes: high 8 bits of each, then both low nibbles
+                    size_t x = 0;
+                    for(; x + 1 < w; x += 2, s += 3) {
+                        d[x]     = static_cast<uint16_t>((s[0] << 4) | (s[2] & 0x0F));
+                        d[x + 1] = static_cast<uint16_t>((s[1] << 4) | (s[2] >> 4));
+                    }
+                    if(x < w)
+                        d[x] = static_cast<uint16_t>((s[0] << 4) | (s[2] & 0x0F));
+                }
+                else {
+                    // Four pixels in five bytes: high 8 bits of each, then the four 2-bit remainders
+                    size_t x = 0;
+                    for(; x + 3 < w; x += 4, s += 5) {
+                        const uint8_t lo = s[4];
+                        d[x]     = static_cast<uint16_t>((s[0] << 2) | (lo & 0x03));
+                        d[x + 1] = static_cast<uint16_t>((s[1] << 2) | ((lo >> 2) & 0x03));
+                        d[x + 2] = static_cast<uint16_t>((s[2] << 2) | ((lo >> 4) & 0x03));
+                        d[x + 3] = static_cast<uint16_t>((s[3] << 2) | ((lo >> 6) & 0x03));
+                    }
+                    for(size_t i = 0; x < w; x++, i++)
+                        d[x] = static_cast<uint16_t>((s[i] << 2) | ((s[4] >> (i * 2)) & 0x03));
+                }
+            }
+
+            return true;
+        }
     }
     //
     
@@ -229,13 +304,25 @@ namespace motioncam {
 
         const int width = outMetadata["width"];
         const int height = outMetadata["height"];
-        const int compressionType = outMetadata["compressionType"];
+        const int compressionType = outMetadata.value("compressionType", 0);
+        const bool isCompressed = outMetadata.value("isCompressed", compressionType != 0);
 
         // Decompress the buffer
         const size_t outputSizeBytes = sizeof(uint16_t) * width*height;
         outData.resize(outputSizeBytes);
 
-        if(compressionType == MOTIONCAM_COMPRESSION_TYPE) {
+        if(!isCompressed || compressionType == 0) {
+            // Bracketed photo captures store the camera buffer as is
+            std::string pixelFormat = outMetadata.value("pixelFormat", std::string());
+            size_t rowStride = 0;
+            if(outMetadata.contains("rowStride") && outMetadata["rowStride"].is_number())
+                rowStride = outMetadata["rowStride"].get<size_t>();
+
+            if(!unpackUncompressed(reinterpret_cast<uint16_t*>(outData.data()), width, height,
+                                   mTmpBuffer.data(), mTmpBuffer.size(), pixelFormat, rowStride))
+                throw IOException("Failed to unpack uncompressed frame");
+        }
+        else if(compressionType == MOTIONCAM_COMPRESSION_TYPE) {
             if(raw::Decode(reinterpret_cast<uint16_t*>(outData.data()), width, height, mTmpBuffer.data(), mTmpBuffer.size()) <= 0)
                 throw IOException("Failed to uncompress frame");
         }

@@ -21,6 +21,8 @@
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="src\app_workspace.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="src\app_shell.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="src\app_settings.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="src\app_connections.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="src\app_companion.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="src\app_pairing.cpp"><Filter>Source Files</Filter></ClCompile>

@@ -421,7 +421,7 @@ struct AppTheme {
     float userScale = 1.0f;  // user scale multiplier on top of system DPI
     float fontScale = 1.0f;
     int mode = 0; // 0=follow Windows, 1=dark, 2=light
-    ImVec4 gradientPrimary = ImVec4(0.20f, 0.58f, 1.00f, 1.00f);
+    ImVec4 gradientPrimary = ImVec4(0.184f, 0.420f, 0.875f, 1.00f);
     ImVec4 gradientSecondary = ImVec4(0.48f, 0.26f, 0.92f, 1.00f);
     float gradientStrength = 0.72f;
     ImVec4 colors[ImGuiCol_COUNT] = {};
@@ -589,7 +589,18 @@ private:
     void renderPaneNavigation(FilePanel& panel);
     void renderTransferDock(float height);
     float transferDockHeight();
-    void renderWorkspaceDrawer();
+    void renderWorkspaceDrawer(float width, float height);
+    enum class Workspace { Files, Apps, Backups, Devices, Settings };
+    void renderSettingsPage();
+    bool m_showSettingsWorkspace = false;
+    int m_settingsSection = 0;
+    bool m_settingsScrollToTop = false;
+    Workspace currentWorkspace() const;
+    void switchWorkspace(Workspace workspace);
+    void renderNavRail(float width, float height);
+    void renderCommandPalette();
+    void renderPaneFooter(FilePanel& panel);
+    bool diskSpaceFor(const FilePanel& panel, uint64_t& total, uint64_t& free);
     std::string deviceDisplayName(int slot) const;
     std::string panelDisplayName(const FilePanel& panel) const;
     bool panelAvailable(const FilePanel& panel) const;
@@ -600,8 +611,6 @@ private:
     enum class ButtonTone { Secondary, Primary, Danger, Quiet };
     bool modernButton(const char* label, const ImVec2& size = ImVec2(0, 0), ButtonTone tone = ButtonTone::Secondary);
     bool modernSmallButton(const char* label);
-    void renderMenuBar();
-    void renderPreferencesWindow();
     void renderCloseConfirmDialog();
     void renderDeviceBar();
     void renderConnectionActivity();
@@ -625,7 +634,6 @@ private:
     void renderApkInstallDialog();
     void renderBackupManagerWindow();
     void registerApkAssociation();
-    void renderThemeWindow();
     void renderNicConfigWindow();
     void renderWifiWizard();
     void openWifiWizard();
@@ -757,6 +765,13 @@ private:
     // USB ↔ WiFi serial mapping (same physical device)
     // Key: USB serial, Value: WiFi serial (IP:port)
     std::string m_usbToWifiSerial;  // e.g. "3ca6acdb" → "192.168.178.192:5555"
+    // USB phones whose ADB network port was already checked while attached (poll thread only).
+    std::unordered_set<std::string> m_tcpipPortChecked;
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point> m_tcpipPortAttempted;
+    // USB phones whose saved WiFi address should come back, until the deadline.
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point> m_pendingWifiReconnect;
+    bool ensureUsbTcpipPorts(const std::vector<DeviceInfo>& adbDevices);
+    void reconnectSavedWifiForUsb(const std::vector<DeviceInfo>& adbDevices);
     std::string m_wifiToUsbSerial;  // reverse mapping
 
     // Get the DeviceClient for a given panel
@@ -854,6 +869,7 @@ private:
     int m_detailsDeviceSlot = 0;
     bool m_showDeviceSettings = false;
     bool m_showTransferChannels = false;
+    bool m_transferDockCollapsed = false;
     std::weak_ptr<TransferBatch> m_transferDetailsBatch;
     std::weak_ptr<TransferBatch> m_cancelDockBatch;
     int m_backupManagerSlot = 0;
@@ -879,6 +895,7 @@ private:
     std::vector<BackupManagerBackupRow> m_backupManagerBackups;
     std::vector<BackupManagerJobAppRow> m_backupManagerJobApps;
     bool m_backupManagerJobOpen = false;
+    int m_backupTab = 0;
     std::string m_backupManagerOpenJobPath;
     std::string m_backupManagerOpenJobTitle;
     bool m_backupManagerNeedsAppRefresh = true;
@@ -1090,4 +1107,19 @@ private:
     char m_debugTagFilter[256] = {};
     void renderDebugWindow();
 
+    // Command palette (Ctrl+K)
+    bool m_showCommandPalette = false;
+    bool m_commandPaletteFocus = false;
+    char m_commandQuery[128] = {};
+    int m_commandSelection = 0;
+
+    // Free space shown in each pane footer, refreshed in the background
+    struct DiskSpaceInfo {
+        uint64_t total = 0, free = 0;
+        bool valid = false, pending = false;
+        std::chrono::steady_clock::time_point checked;
+    };
+    std::mutex m_diskSpaceMutex;
+    std::map<std::string, DiskSpaceInfo> m_diskSpace;
+    BackgroundWork m_infoWork{1, [](std::exception_ptr) { LOG_ERROR("Files", "Disk space worker failed"); }};
 };

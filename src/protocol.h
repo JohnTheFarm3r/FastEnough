@@ -4,7 +4,7 @@
 
 #define AFM_PORT 5740
 #define AFM_MAGIC 0x41464D53
-#define AFM_VERSION 4
+#define AFM_VERSION 5
 #define AFM_CHUNK_SIZE (4 * 1024 * 1024)
 
 enum {
