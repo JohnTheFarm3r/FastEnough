@@ -421,7 +421,7 @@ struct AppTheme {
     float userScale = 1.0f;  // user scale multiplier on top of system DPI
     float fontScale = 1.0f;
     int mode = 0; // 0=follow Windows, 1=dark, 2=light
-    ImVec4 gradientPrimary = ImVec4(0.184f, 0.420f, 0.875f, 1.00f);
+    ImVec4 gradientPrimary = ImVec4(0.949f, 0.663f, 0.231f, 1.00f); // Console amber
     ImVec4 gradientSecondary = ImVec4(0.48f, 0.26f, 0.92f, 1.00f);
     float gradientStrength = 0.72f;
     ImVec4 colors[ImGuiCol_COUNT] = {};
@@ -440,6 +440,7 @@ public:
     void render();
     bool wantsHighFps();
     void applyScale(float newScale);
+    bool isTitleBarDragArea(float x, float y) const; // custom title bar hit test (client pixels)
     AppPreferences m_prefs;
     AppTheme m_theme;
     float m_systemDpiScale = 1.0f;  // set from main.cpp before first render
@@ -598,6 +599,10 @@ private:
     Workspace currentWorkspace() const;
     void switchWorkspace(Workspace workspace);
     void renderNavRail(float width, float height);
+    void renderTitleBar(float height);
+    void renderTopNav(float height);
+    float m_titleBarHeight = 0.0f;                 // client pixels, updated every frame
+    std::vector<ImVec4> m_titleBarControls;        // interactive rectangles inside the title bar
     void renderCommandPalette();
     void renderPaneFooter(FilePanel& panel);
     bool diskSpaceFor(const FilePanel& panel, uint64_t& total, uint64_t& free);
@@ -650,6 +655,8 @@ private:
     void openAndroidFile(FilePanel& panel, int index);
     void renderOpenFileCard();
     void requestMcrawMount(FilePanel& panel, const std::string& path);
+    void openMcrawFrames(FilePanel& panel, int index);
+    void playMcraw(FilePanel& panel, int index);
 
     void refreshWindowsPanel(FilePanel& panel);
     void refreshAndroidPanel(FilePanel& panel);
@@ -772,6 +779,8 @@ private:
     std::unordered_map<std::string, std::chrono::steady_clock::time_point> m_pendingWifiReconnect;
     bool ensureUsbTcpipPorts(const std::vector<DeviceInfo>& adbDevices);
     void reconnectSavedWifiForUsb(const std::vector<DeviceInfo>& adbDevices);
+    void finishLateWifiSetup(const std::string& serial);
+    std::unordered_map<std::string, std::string> m_lateWifiSetupTried; // last WiFi address tried per USB serial
     std::string m_wifiToUsbSerial;  // reverse mapping
 
     // Get the DeviceClient for a given panel
@@ -1074,6 +1083,11 @@ private:
     // This ensures the UI NEVER blocks on DeviceClient operations
     std::thread m_asyncThread;
     BackgroundWork m_listingWork{2, [](std::exception_ptr) { LOG_ERROR("Files", "Folder worker failed"); }};
+    // Deletes on the PC. Separate from the phone queue so neither waits for the other.
+    BackgroundWork m_localDeleteWork{1, [](std::exception_ptr) { LOG_ERROR("Files", "Delete worker failed"); }};
+    std::atomic<int> m_localDeletes{0};
+    std::string m_localDeleteStatus; // shown in the status bar while deleting, UI thread only
+    void deleteOnPc(FilePanel& panel, std::vector<std::string> paths, bool permanent);
     BackgroundWork m_manifestWork{1, [](std::exception_ptr) { LOG_ERROR("Transfer", "Source scan worker failed"); }};
     std::mutex m_asyncMutex;
     std::condition_variable m_asyncCV;

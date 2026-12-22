@@ -8,8 +8,10 @@
 #include "imgui_internal.h"
 #include "mcraw_local.h"
 #include "mcraw_projfs.h"
+#include "player.h"
 #include "device_dokan.h"
 #include "transfer_coverage.h"
+#include "resources.h"
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <Windows.h>
@@ -1354,6 +1356,7 @@ void AppTheme::save() {
     std::ofstream f(path);
     if (!f) return;
     f << "[Theme]\n";
+    f << "style=console1\n";
     f << "userScale=" << userScale << "\n";
     f << "fontScale=" << fontScale << "\n";
     f << "mode=" << mode << "\n";
@@ -1379,8 +1382,11 @@ void AppTheme::load() {
     if (!f) return;
     std::string line;
     bool hasAdaptiveThemeSettings = false;
+    bool consoleStyle = false;
     while (std::getline(f, line)) {
-        if (line.find("userScale=") == 0) {
+        if (line.find("style=console") == 0) {
+            consoleStyle = true;
+        } else if (line.find("userScale=") == 0) {
             userScale = std::stof(line.substr(10));
             if (userScale < 0.5f) userScale = 0.5f;
             if (userScale > 3.0f) userScale = 3.0f;
@@ -1417,6 +1423,11 @@ void AppTheme::load() {
     }
     if (!hasAdaptiveThemeSettings)
         customColors = false;
+    if (!consoleStyle) {
+        // First start after the Console redesign: adopt the new accent and palette.
+        gradientPrimary = AppTheme().gradientPrimary;
+        customColors = false;
+    }
 }
 
 // Defined in main.cpp — for real quit (bypassing minimize-to-tray)
@@ -1443,6 +1454,7 @@ static bool deleteWindowsFiles(const std::vector<std::string>& paths, bool perma
 
     pfo->SetOperationFlags(flags);
 
+    size_t queued = 0;
     for (const auto& path : paths) {
         // Convert to wide string
         int wlen = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
@@ -1452,17 +1464,23 @@ static bool deleteWindowsFiles(const std::vector<std::string>& paths, bool perma
         IShellItem* pItem = nullptr;
         hr = SHCreateItemFromParsingName(wpath.c_str(), nullptr, IID_PPV_ARGS(&pItem));
         if (SUCCEEDED(hr)) {
-            pfo->DeleteItem(pItem, nullptr);
+            if (SUCCEEDED(pfo->DeleteItem(pItem, nullptr))) ++queued;
             pItem->Release();
         }
     }
 
-    hr = pfo->PerformOperations();
+    BOOL aborted = FALSE;
+    hr = queued ? pfo->PerformOperations() : S_OK;
+    if (queued) pfo->GetAnyOperationsAborted(&aborted);
     pfo->Release();
     if (needUninit) CoUninitialize();
 
     if (FAILED(hr)) {
         error = "Delete operation failed (HRESULT: " + std::to_string(hr) + ")";
+        return false;
+    }
+    if (aborted || queued < paths.size()) {
+        error = "Some items could not be deleted";
         return false;
     }
     return true;
@@ -1525,6 +1543,7 @@ App::~App() {
     m_asyncCV.notify_all();
     m_listingWork.stop();
     m_manifestWork.stop();
+    m_localDeleteWork.stop();
     if (m_batchThread.joinable()) m_batchThread.join();
     if (m_pollThread.joinable()) m_pollThread.join();
     if (m_asyncThread.joinable()) m_asyncThread.join();
@@ -1909,89 +1928,93 @@ void App::setupStyle() {
     m_resolvedLightTheme = m_theme.mode == 2 || (m_theme.mode == 0 && windowsUsesLightAppTheme());
     BOOL darkTitle = !m_resolvedLightTheme;
     if (g_mainHwnd) DwmSetWindowAttribute(g_mainHwnd, 20, &darkTitle, sizeof(darkTitle));
-    if (m_resolvedLightTheme) ImGui::StyleColorsLight(); else ImGui::StyleColorsDark();
+    const bool light = m_resolvedLightTheme;
+    ImVec4 accent = m_theme.gradientPrimary;
+    accent.w = 1.0f;
+    ui::setTokens(light, accent);
+    const ui::Tokens& t = ui::tok();
+    if (light) ImGui::StyleColorsLight(); else ImGui::StyleColorsDark();
     ImGuiStyle& style = ImGui::GetStyle();
-    style.WindowRounding = 8;
-    style.ChildRounding = 8;
-    style.FrameRounding = 6;
-    style.PopupRounding = 8;
-    style.GrabRounding = 6;
-    style.ScrollbarRounding = 9;
-    style.TabRounding = 6;
+    style.WindowRounding = 6;
+    style.ChildRounding = 6;
+    style.FrameRounding = 4;
+    style.PopupRounding = 6;
+    style.GrabRounding = 3;
+    style.ScrollbarRounding = 5;
+    style.TabRounding = 4;
     style.WindowBorderSize = style.ChildBorderSize = style.PopupBorderSize = 1;
     style.FrameBorderSize = 1;
     style.WindowPadding = ImVec2(12, 12);
-    style.FramePadding = ImVec2(10, 6);
+    style.FramePadding = ImVec2(9, 6);
     style.ItemSpacing = ImVec2(8, 6);
     style.ItemInnerSpacing = ImVec2(8, 4);
     style.CellPadding = ImVec2(10, 5);
+    style.IndentSpacing = 16;
     style.ScrollbarSize = 10;
     style.GrabMinSize = 12;
+    style.TabBorderSize = 0;
     style.SeparatorTextBorderSize = 1;
-    style.DisabledAlpha = 0.45f;
+    style.SelectableTextAlign = ImVec2(0.0f, 0.5f);
+    style.ButtonTextAlign = ImVec2(0.5f, 0.5f);
+    style.WindowTitleAlign = ImVec2(0.0f, 0.5f);
+    style.WindowMenuButtonPosition = ImGuiDir_None; // Console title bars: no collapse arrow, close button only
+    style.DisabledAlpha = 0.42f;
     style.Alpha = 1;
     style.AntiAliasedLines = style.AntiAliasedFill = true;
-    auto color = [](int r, int g, int b, float a = 1.0f) { return ImVec4(r/255.0f,g/255.0f,b/255.0f,a); };
-    auto blend = [](ImVec4 a, ImVec4 b, float t) {
-        return ImVec4(a.x+(b.x-a.x)*t, a.y+(b.y-a.y)*t, a.z+(b.z-a.z)*t, a.w+(b.w-a.w)*t);
+    style.AntiAliasedLinesUseTex = true;
+    auto blend = [](ImVec4 a, ImVec4 b, float f) {
+        return ImVec4(a.x+(b.x-a.x)*f, a.y+(b.y-a.y)*f, a.z+(b.z-a.z)*f, a.w+(b.w-a.w)*f);
     };
-    bool light = m_resolvedLightTheme;
-    ImVec4 accent = m_theme.gradientPrimary;
-    ImVec4 canvas = light ? color(243,245,248) : color(15,18,24);
-    ImVec4 surface = light ? color(255,255,255) : color(19,24,32);
-    ImVec4 raised = light ? color(246,247,249) : color(26,32,41);
-    ImVec4 hover = light ? color(234,238,243) : color(34,42,53);
-    ImVec4 selected = light ? blend(color(255,255,255), accent, 0.16f) : blend(color(19,24,32), accent, 0.22f);
-    ImVec4 border = light ? color(218,223,230) : color(37,45,57);
-    ImVec4 inset = light ? color(250,251,252) : color(15,19,24);
+    const ImVec4 selected = ui::alpha(accent, light ? 0.18f : 0.16f);
     auto* c = style.Colors;
-    c[ImGuiCol_Text] = light ? color(24,30,40) : color(230,234,240);
-    c[ImGuiCol_TextDisabled] = light ? color(88,98,112) : color(154,164,178);
-    c[ImGuiCol_WindowBg] = canvas;
-    c[ImGuiCol_ChildBg] = surface;
-    c[ImGuiCol_PopupBg] = light ? surface : color(26,32,41);
-    c[ImGuiCol_Border] = border;
-    c[ImGuiCol_BorderShadow] = color(0,0,0,0);
-    c[ImGuiCol_FrameBg] = inset;
-    c[ImGuiCol_FrameBgHovered] = blend(inset, hover, 0.7f);
-    c[ImGuiCol_FrameBgActive] = blend(inset, selected, 0.5f);
-    c[ImGuiCol_TitleBg] = surface;
-    c[ImGuiCol_TitleBgActive] = raised;
-    c[ImGuiCol_TitleBgCollapsed] = surface;
-    c[ImGuiCol_MenuBarBg] = canvas;
-    c[ImGuiCol_Button] = raised;
-    c[ImGuiCol_ButtonHovered] = hover;
-    c[ImGuiCol_ButtonActive] = selected;
+    c[ImGuiCol_Text] = t.text;
+    c[ImGuiCol_TextDisabled] = t.muted;
+    c[ImGuiCol_WindowBg] = t.canvas;
+    c[ImGuiCol_ChildBg] = t.surface;
+    c[ImGuiCol_PopupBg] = light ? t.raised : t.raised;
+    c[ImGuiCol_Border] = t.border;
+    c[ImGuiCol_BorderShadow] = ImVec4(0,0,0,0);
+    c[ImGuiCol_FrameBg] = t.field;
+    c[ImGuiCol_FrameBgHovered] = light ? blend(t.field, t.hover, 0.6f) : blend(t.field, t.hover, 0.5f);
+    c[ImGuiCol_FrameBgActive] = t.field;
+    c[ImGuiCol_TitleBg] = t.titleBar;
+    c[ImGuiCol_TitleBgActive] = t.titleBar;
+    c[ImGuiCol_TitleBgCollapsed] = t.titleBar;
+    c[ImGuiCol_MenuBarBg] = t.canvas;
+    c[ImGuiCol_Button] = t.raised;
+    c[ImGuiCol_ButtonHovered] = t.hover;
+    c[ImGuiCol_ButtonActive] = t.pressed;
     c[ImGuiCol_Header] = selected;
-    c[ImGuiCol_HeaderHovered] = blend(surface, hover, light ? 0.9f : 0.85f);
-    c[ImGuiCol_HeaderActive] = selected;
-    c[ImGuiCol_Separator] = border;
+    c[ImGuiCol_HeaderHovered] = t.hover;
+    c[ImGuiCol_HeaderActive] = ui::alpha(accent, light ? 0.24f : 0.22f);
+    c[ImGuiCol_Separator] = t.border;
     c[ImGuiCol_SeparatorHovered] = accent;
     c[ImGuiCol_SeparatorActive] = accent;
-    c[ImGuiCol_ResizeGrip] = color(0,0,0,0);
-    c[ImGuiCol_ResizeGripHovered] = blend(border, accent, 0.5f);
+    c[ImGuiCol_ResizeGrip] = ImVec4(0,0,0,0);
+    c[ImGuiCol_ResizeGripHovered] = ui::alpha(accent, 0.5f);
     c[ImGuiCol_ResizeGripActive] = accent;
-    c[ImGuiCol_TableHeaderBg] = surface;
-    c[ImGuiCol_TableBorderStrong] = border;
-    c[ImGuiCol_TableBorderLight] = color(0,0,0,0);
-    c[ImGuiCol_TableRowBg] = color(0,0,0,0);
-    c[ImGuiCol_TableRowBgAlt] = light ? color(0,0,0,0.018f) : color(255,255,255,0.012f);
+    c[ImGuiCol_TableHeaderBg] = t.surface;
+    c[ImGuiCol_TableBorderStrong] = t.border;
+    c[ImGuiCol_TableBorderLight] = t.divider;
+    c[ImGuiCol_TableRowBg] = ImVec4(0,0,0,0);
+    c[ImGuiCol_TableRowBgAlt] = light ? ImVec4(0,0,0,0.022f) : ImVec4(1,1,1,0.012f);
     c[ImGuiCol_CheckMark] = accent;
     c[ImGuiCol_SliderGrab] = accent;
-    c[ImGuiCol_SliderGrabActive] = blend(accent, color(255,255,255), 0.2f);
-    c[ImGuiCol_ScrollbarBg] = color(0,0,0,0);
-    c[ImGuiCol_ScrollbarGrab] = light ? color(200,206,214) : color(47,56,70);
-    c[ImGuiCol_ScrollbarGrabHovered] = light ? color(170,178,190) : color(66,77,94);
-    c[ImGuiCol_ScrollbarGrabActive] = accent;
-    c[ImGuiCol_Tab] = raised;
-    c[ImGuiCol_TabSelected] = selected;
-    c[ImGuiCol_TabHovered] = hover;
-    c[ImGuiCol_TextSelectedBg] = blend(selected, accent, 0.25f);
+    c[ImGuiCol_SliderGrabActive] = ui::shade(accent, 0.15f);
+    c[ImGuiCol_ScrollbarBg] = ImVec4(0,0,0,0);
+    c[ImGuiCol_ScrollbarGrab] = t.borderStrong;
+    c[ImGuiCol_ScrollbarGrabHovered] = blend(t.borderStrong, t.muted, 0.35f);
+    c[ImGuiCol_ScrollbarGrabActive] = blend(t.borderStrong, t.muted, 0.6f);
+    c[ImGuiCol_Tab] = t.raised;
+    c[ImGuiCol_TabSelected] = t.surface;
+    c[ImGuiCol_TabHovered] = t.hover;
+    c[ImGuiCol_TabSelectedOverline] = accent;
+    c[ImGuiCol_TextSelectedBg] = ui::alpha(accent, 0.35f);
     c[ImGuiCol_NavHighlight] = accent;
     c[ImGuiCol_DragDropTarget] = accent;
     c[ImGuiCol_PlotHistogram] = accent;
     c[ImGuiCol_PlotLines] = accent;
-    c[ImGuiCol_ModalWindowDimBg] = color(0,0,0,light?0.25f:0.55f);
+    c[ImGuiCol_ModalWindowDimBg] = ImVec4(0,0,0,light?0.30f:0.62f);
 }
 
 bool App::modernButton(const char* label, const ImVec2& requestedSize, ButtonTone tone) {
@@ -1999,13 +2022,7 @@ bool App::modernButton(const char* label, const ImVec2& requestedSize, ButtonTon
 }
 
 bool App::modernSmallButton(const char* label) {
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6*ui::scale(), 3*ui::scale()));
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0);
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0,0,0,0));
-    bool pressed = ImGui::Button(label);
-    ImGui::PopStyleColor();
-    ImGui::PopStyleVar(2);
-    return pressed;
+    return ui::button(label, ui::Icon::None, ui::Appearance::Quiet, ImVec2(0, std::round(ImGui::GetFontSize() + 10 * ui::scale())));
 }
 
 void App::render() {
@@ -2083,16 +2100,8 @@ void App::render() {
                 appendPathSeparator(np, sep[0]);
                 np += name;
                 navigateToDirectory(*focused, np);
-            } else if (endsWithCI(name, ".mcraw") && !focused->isAndroid) {
-                std::string mcrawFullPath = focused->currentPath;
-                appendPathSeparator(mcrawFullPath, '\\');
-                mcrawFullPath += name;
-                requestMcrawMount(*focused, mcrawFullPath);
-            } else if (endsWithCI(name, ".mcraw") && focused->isAndroid) {
-                std::string np = focused->currentPath;
-                appendPathSeparator(np, '/');
-                np += name;
-                navigateToDirectory(*focused, np);
+            } else if (endsWithCI(name, ".mcraw")) {
+                playMcraw(*focused, focused->focusedIndex);
             }
         }
     }
@@ -2286,79 +2295,93 @@ void App::render() {
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0,0));
     ImGui::Begin("##MainWindow", nullptr, mainFlags);
     ImGui::PopStyleVar(4);
-    const float railWidth = std::round(76 * s);
-    renderNavRail(railWidth, vp->WorkSize.y);
-    ImGui::SetCursorPos(ImVec2(railWidth, 0));
+    const float titleHeight = std::round(36 * s);
+    const float navHeight = std::round(40 * s);
+    ImGui::SetCursorPos(ImVec2(0, 0));
+    renderTitleBar(titleHeight);
+    ImGui::SetCursorPos(ImVec2(0, titleHeight));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0,0));
-    ImGui::BeginChild("##Shell", ImVec2(vp->WorkSize.x - railWidth, vp->WorkSize.y), ImGuiChildFlags_None,
+    ImGui::BeginChild("##Shell", ImVec2(vp->WorkSize.x, std::max(1.0f, vp->WorkSize.y - titleHeight)), ImGuiChildFlags_None,
         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoBackground);
     ImGui::PopStyleVar();
-    renderWorkspaceHeader();
-    const float headerHeight = ui::controlHeight()+16*s;
-    ImGui::SetCursorPosY(headerHeight);
+    const float shellWidth = ImGui::GetWindowWidth();
+    const float shellHeight = ImGui::GetWindowHeight();
+    renderTopNav(navHeight);
     if (m_showSettingsWorkspace && (m_showBackupManager || m_showAppsWorkspace || m_showConnectionsWorkspace)) m_showSettingsWorkspace = false;
     if (m_workspaceDrawer == 3) { m_workspaceDrawer = 0; switchWorkspace(Workspace::Settings); }
     const bool pageWorkspace = m_showBackupManager || m_showAppsWorkspace || m_showConnectionsWorkspace || m_showSettingsWorkspace;
+    float contentTop = navHeight;
     if (!pageWorkspace) {
+        ImGui::SetCursorPos(ImVec2(0, contentTop));
         renderWorkspaceToolbar();
-        ImGui::SetCursorPosY(headerHeight+ui::controlHeight()+12*s);
+        contentTop += std::round(44 * s);
         if (m_compareEnabled) {
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14*s, 6*s));
-            ImGui::BeginChild("##CompareControls", ImVec2(0, ui::controlHeight()+12*s), ImGuiChildFlags_AlwaysUseWindowPadding,
-                ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoBackground);
+            ImGui::SetCursorPos(ImVec2(0, contentTop));
+            const float compareH = ui::controlHeight() + std::round(12 * s);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(std::round(10*s), std::round(6*s)));
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::tok().canvas);
+            ImGui::BeginChild("##CompareControls", ImVec2(shellWidth, compareH), ImGuiChildFlags_AlwaysUseWindowPadding,
+                ImGuiWindowFlags_NoScrollbar);
+            ImGui::PopStyleColor();
             ImGui::PopStyleVar();
+            {
+                const ImVec2 wp = ImGui::GetWindowPos();
+                ImGui::GetWindowDrawList()->AddLine(ImVec2(wp.x, wp.y + compareH - 1), ImVec2(wp.x + shellWidth, wp.y + compareH - 1), ui::col(ui::tok().border));
+            }
             renderCompareToolbar();
             ImGui::EndChild();
+            contentTop += compareH;
         }
     }
-    float dockHeight = transferDockHeight();
-    float statusHeight = std::max(36*s, ImGui::GetFontSize()+18*s);
-    float bodyY = ImGui::GetCursorPosY()+8*s;
-    float bodyHeight = std::max(120*s, vp->WorkSize.y-bodyY-dockHeight-statusHeight-8*s);
-    ImGui::SetCursorPosY(bodyY);
-    ImGui::SetCursorPosX(14*s);
-    const bool inspectorOpen = m_workspaceDrawer != 0 && !m_showSettingsWorkspace;
-    const float inspectorWidth = inspectorOpen ? std::round(std::min(340*s, ImGui::GetContentRegionAvail().x*0.4f)) : 0.0f;
-    const float inspectorSpace = inspectorOpen ? inspectorWidth + 12*s : 0.0f;
+    const float dockHeight = transferDockHeight();
+    const float statusHeight = std::round(26 * s);
+    const float bodyY = contentTop;
+    const float bodyHeight = std::max(120*s, shellHeight - bodyY - dockHeight - statusHeight);
+    // File details belong to the Files view; the device drawer can sit beside any page but Settings.
+    const bool inspectorOpen = (m_workspaceDrawer == 1 && !pageWorkspace) || (m_workspaceDrawer == 2 && !m_showSettingsWorkspace);
+    const float inspectorWidth = inspectorOpen ? std::round(std::min(340*s, shellWidth*0.4f)) : 0.0f;
     if (pageWorkspace) {
-        const bool flush = m_showConnectionsWorkspace || m_showSettingsWorkspace;
-        if (flush) ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(0,0));
-        ImGui::BeginChild("##WorkspacePage",ImVec2(-14*s-inspectorSpace,bodyHeight),
-            m_showConnectionsWorkspace ? ImGuiChildFlags_None : ImGuiChildFlags_Borders);
-        if (flush) ImGui::PopStyleVar();
+        // Pages sit on the canvas with a uniform 12 px margin; each page draws its own cards.
+        const float margin = std::round(12 * s);
+        ImGui::SetCursorPos(ImVec2(0, bodyY));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(margin, margin));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::tok().canvas);
+        ImGui::BeginChild("##WorkspacePage", ImVec2(shellWidth - inspectorWidth, bodyHeight), ImGuiChildFlags_AlwaysUseWindowPadding,
+            ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar();
         if (m_showSettingsWorkspace) renderSettingsPage();
         else if (m_showBackupManager) renderBackupManagerWindow();
         else if (m_showAppsWorkspace) renderAppsPanel(m_appsWorkspacePanel,PanelSide::Left);
         else renderConnectionManager(m_connectionsWorkspacePanel);
         ImGui::EndChild();
     } else {
-        // The content region can be narrower than the margin during resizes, and a
-        // negative width would make the clamp bounds below cross.
-        float width = std::max(0.0f, ImGui::GetContentRegionAvail().x-14*s-inspectorSpace);
-        float gap=12*s;
-        float leftWidth=std::clamp((width-gap)*m_prefs.paneSplit, std::min(240*s,width*0.3f), std::max(width*0.7f,width-240*s-gap));
-        auto pane = [&](FilePanel& panel, PanelSide side, float paneWidth) {
-            bool active=m_lastFocusedPanel==&panel || (!m_lastFocusedPanel && side==PanelSide::Right);
-            ImVec4 border=ImGui::GetStyleColorVec4(ImGuiCol_Border);
-            if(active) {
-                ImVec4 accent=ImGui::GetStyleColorVec4(ImGuiCol_CheckMark);
-                border=ImVec4(border.x+(accent.x-border.x)*0.35f,border.y+(accent.y-border.y)*0.35f,border.z+(accent.z-border.z)*0.35f,1);
-            }
-            {
-                const ImVec2 paneMin=ImGui::GetCursorScreenPos();
-                ImGui::GetWindowDrawList()->AddRectFilled(paneMin,ImVec2(paneMin.x+paneWidth,paneMin.y+bodyHeight),
-                    ImGui::GetColorU32(ImGuiCol_ChildBg),ImGui::GetStyle().ChildRounding);
-            }
-            ImGui::PushStyleColor(ImGuiCol_Border,border);
-            ImGui::PushStyleColor(ImGuiCol_ChildBg,ImVec4(0,0,0,0));
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(12*s,10*s));
-            ImGui::BeginChild(side==PanelSide::Left?"##LeftPanel":"##RightPanel",ImVec2(paneWidth,bodyHeight),ImGuiChildFlags_Borders,ImGuiWindowFlags_NoScrollbar);
-            ImGui::PopStyleVar();ImGui::PopStyleColor(2);
+        // Two panes edge to edge, separated by a draggable one pixel divider.
+        const float width = std::max(0.0f, shellWidth - inspectorWidth);
+        const float gap = std::round(5 * s);
+        const float minPane = std::min(300*s, width*0.3f);
+        float leftWidth = std::round(std::clamp((width-gap)*m_prefs.paneSplit, minPane, std::max(minPane, width-gap-minPane)));
+        auto pane = [&](FilePanel& panel, PanelSide side, float x, float paneWidth) {
+            const bool active = m_lastFocusedPanel==&panel || (!m_lastFocusedPanel && side==PanelSide::Right);
+            ImGui::SetCursorPos(ImVec2(x, bodyY));
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::tok().surface);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0,0));
+            ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0);
+            ImGui::BeginChild(side==PanelSide::Left?"##LeftPanel":"##RightPanel", ImVec2(paneWidth,bodyHeight), ImGuiChildFlags_None,
+                ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+            ImGui::PopStyleVar(2);
+            ImGui::PopStyleColor();
             auto min=ImGui::GetWindowPos();auto size=ImGui::GetWindowSize();
             if(side==PanelSide::Left){m_leftPanelMin=min;m_leftPanelMax=ImVec2(min.x+size.x,min.y+size.y);}
             else {m_rightPanelMin=min;m_rightPanelMax=ImVec2(min.x+size.x,min.y+size.y);}
             if(ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows))m_lastFocusedPanel=&panel;
             renderPanel(panel,side);
+            if (active) {
+                // Active pane marker: two pixel accent line along the top edge.
+                ImGui::GetWindowDrawList()->PushClipRect(min, ImVec2(min.x+size.x, min.y+size.y), false);
+                ImGui::GetWindowDrawList()->AddRectFilled(min, ImVec2(min.x+size.x, min.y+std::round(2*s)), ui::col(ui::tok().accent));
+                ImGui::GetWindowDrawList()->PopClipRect();
+            }
             FilePanel* source = nullptr;
             const ImGuiPayload* drag = ImGui::GetDragDropPayload();
             if (drag && drag->IsDataType("FILE_DRAG") && drag->DataSize == sizeof(DragPayload)) {
@@ -2373,34 +2396,35 @@ void App::render() {
                 m_dragSourcePanel = nullptr;
             }
         };
-        pane(m_leftPanel,PanelSide::Left,leftWidth);
-        ImGui::SameLine(0,0);
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize,0);
-        ImGui::PushStyleColor(ImGuiCol_Button,ImVec4(0,0,0,0));
-        ImGui::Button("##PaneDivider",ImVec2(gap,bodyHeight));
-        ImGui::PopStyleColor();ImGui::PopStyleVar();
+        pane(m_leftPanel,PanelSide::Left,0,leftWidth);
+        // Divider: surface coloured gap with a one pixel line, draggable to resize the panes.
+        ImGui::SetCursorPos(ImVec2(leftWidth, bodyY));
+        ImGui::InvisibleButton("##PaneDivider",ImVec2(gap,bodyHeight));
         if(ImGui::IsItemHovered()||ImGui::IsItemActive())ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
         if(ImGui::IsItemActive()&&ImGui::IsMouseDragging(ImGuiMouseButton_Left))
-            m_prefs.paneSplit=std::clamp(m_prefs.paneSplit+io.MouseDelta.x/(width-gap),0.3f,0.7f);
+            m_prefs.paneSplit=std::clamp(m_prefs.paneSplit+io.MouseDelta.x/std::max(1.0f,width-gap),0.25f,0.75f);
         if(ImGui::IsItemFocused()) {
-            if(ImGui::IsKeyPressed(ImGuiKey_LeftArrow))m_prefs.paneSplit=std::max(0.3f,m_prefs.paneSplit-0.02f);
-            if(ImGui::IsKeyPressed(ImGuiKey_RightArrow))m_prefs.paneSplit=std::min(0.7f,m_prefs.paneSplit+0.02f);
+            if(ImGui::IsKeyPressed(ImGuiKey_LeftArrow))m_prefs.paneSplit=std::max(0.25f,m_prefs.paneSplit-0.02f);
+            if(ImGui::IsKeyPressed(ImGuiKey_RightArrow))m_prefs.paneSplit=std::min(0.75f,m_prefs.paneSplit+0.02f);
         }
         if(ImGui::IsItemDeactivated())m_prefs.save();
-        auto a=ImGui::GetItemRectMin(),b=ImGui::GetItemRectMax();
-        ImGui::GetWindowDrawList()->AddLine(ImVec2((a.x+b.x)*0.5f,(a.y+b.y)*0.5f-14*s),ImVec2((a.x+b.x)*0.5f,(a.y+b.y)*0.5f+14*s),ImGui::GetColorU32(ImGuiCol_Border),2*s);
-        ImGui::SameLine(0,0);
-        pane(m_rightPanel,PanelSide::Right,width-gap-leftWidth);
+        {
+            const ImVec2 a=ImGui::GetItemRectMin(),b=ImGui::GetItemRectMax();
+            ImDrawList* dl=ImGui::GetWindowDrawList();
+            dl->AddRectFilled(a,b,ui::col(ui::tok().surface));
+            const float lx=std::round((a.x+b.x)*0.5f);
+            const bool dragging=ImGui::IsItemActive()||ImGui::IsItemHovered();
+            dl->AddRectFilled(ImVec2(lx,a.y),ImVec2(lx+std::max(1.0f,std::round(s)),b.y),ui::col(dragging?ui::tok().accent:ui::tok().border));
+        }
+        pane(m_rightPanel,PanelSide::Right,leftWidth+gap,width-gap-leftWidth);
     }
     if (inspectorOpen) {
-        ImGui::SameLine(0,12*s);
-        ImGui::SetCursorPosY(bodyY);
+        ImGui::SetCursorPos(ImVec2(shellWidth - inspectorWidth, bodyY));
         renderWorkspaceDrawer(inspectorWidth,bodyHeight);
     }
-    ImGui::SetCursorPosX(0);
-    ImGui::SetCursorPosY(bodyY+bodyHeight+8*s);
+    ImGui::SetCursorPos(ImVec2(0, bodyY+bodyHeight));
     renderTransferDock(dockHeight);
-    ImGui::SetCursorPosY(bodyY+bodyHeight+8*s+dockHeight);
+    ImGui::SetCursorPos(ImVec2(0, bodyY+bodyHeight+dockHeight));
     renderStatusBar();
     ImGui::EndChild();
     ImGui::End();
@@ -2485,19 +2509,39 @@ void App::render() {
                 popupSerial = m_devices[m_selectedDevice].serial;
         }
         if (!m_connectionPopupScanned) {
-            ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Scanning...");
+            ImGui::TextColored(ui::semantic(ImVec4(1, 0.8f, 0.3f, 1)), "Scanning...");
         } else if (!popupSerial.empty()) {
             bool foundAny = !m_detectedIps.empty();
+            const float rowH = std::round(40 * s);
+            const float btnH = ui::controlHeight();
             for (auto& det : m_detectedIps) {
-                ImGui::BulletText("%s: %s", det.label.c_str(), det.ip.c_str());
-                ImGui::SameLine();
-
+                const ImVec2 rp = ImGui::GetCursorScreenPos();
+                const float rw = ImGui::GetContentRegionAvail().x;
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                dl->AddRectFilled(rp, ImVec2(rp.x + rw, rp.y + rowH), ui::col(ui::tok().field), 4 * s);
+                dl->AddRect(rp, ImVec2(rp.x + rw, rp.y + rowH), ui::col(ui::tok().border), 4 * s);
+                ui::icon(ui::Icon::Usb, ImVec2(rp.x + 12 * s, std::round(rp.y + (rowH - 15 * s) * 0.5f)), std::round(15 * s), ui::col(ui::tok().muted));
                 bool isCurrent = m_device.isDirectConnection() && m_device.deviceIp() == det.ip;
+                std::string btnId = "Connect##" + det.iface;
+                const float btnW = ui::buttonWidth(btnId.c_str());
+                const float trailW = isCurrent ? ui::badgeSize("ACTIVE").x : btnW;
+                const float textX = rp.x + 36 * s;
+                const float textW = std::max(0.0f, rp.x + rw - 8 * s - trailW - 12 * s - textX);
+                ImFont* mono = ui::mono();
+                const float twoH = ImGui::GetFontSize() + 3 * s + mono->FontSize;
+                const float ty = std::round(rp.y + (rowH - twoH) * 0.5f);
+                ui::drawTextClipped(ImVec2(textX, ty), det.label, textW, ui::col(ui::tok().text));
+                ui::drawTextClipped(ImVec2(textX, std::round(ty + ImGui::GetFontSize() + 3 * s)), det.ip, textW, ui::col(ui::tok().muted), mono->FontSize, mono);
                 if (isCurrent) {
-                    ImGui::TextColored(ImVec4(0.3f, 1, 0.5f, 1), "(active)");
+                    const ImVec2 bs = ui::badgeSize("ACTIVE");
+                    ui::drawBadge(ImVec2(std::round(rp.x + rw - 8 * s - bs.x), std::round(rp.y + (rowH - bs.y) * 0.5f)), "ACTIVE", ui::tok().green, ui::alpha(ui::tok().green, 0.13f));
+                    ImGui::Dummy(ImVec2(rw, rowH));
                 } else {
-                    std::string btnId = "Connect##" + det.iface;
-                    if (modernButton(btnId.c_str(), ImVec2(0, 0), ButtonTone::Primary)) {
+                    ImGui::SetCursorScreenPos(ImVec2(std::round(rp.x + rw - 6 * s - btnW), std::round(rp.y + (rowH - btnH) * 0.5f)));
+                    const bool connectPressed = modernButton(btnId.c_str(), ImVec2(btnW, btnH), ButtonTone::Primary);
+                    ImGui::SetCursorScreenPos(rp);
+                    ImGui::Dummy(ImVec2(rw, rowH));
+                    if (connectPressed) {
                         std::string connectIp = det.ip;
                         std::string ser = popupSerial;
                         ImGui::CloseCurrentPopup();
@@ -2515,9 +2559,9 @@ void App::render() {
             }
 
             if (!foundAny) {
-                ImGui::TextColored(ImVec4(1, 0.6f, 0.2f, 1), "No network interfaces found.");
+                ImGui::TextColored(ui::semantic(ImVec4(1, 0.6f, 0.2f, 1)), "No network interfaces found.");
                 ImGui::Spacing();
-                if (modernButton("Enable USB Tethering", ImVec2(-1, ui::footerButtonHeight()), ButtonTone::Primary)) {
+                if (modernButton("Enable USB Tethering", ImVec2(ImGui::GetContentRegionAvail().x, ui::footerButtonHeight()), ButtonTone::Primary)) {
                     std::string ser = popupSerial;
                     ImGui::CloseCurrentPopup();
                     postAsync("Enabling USB tethering...", [this, ser]() {
@@ -2535,10 +2579,15 @@ void App::render() {
 
         // Manual IP input
         ui::sectionLabel("MANUAL IP");
-        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 110 * s);
-        bool enterIp = ImGui::InputText("##ManualIP", m_manualIp, sizeof(m_manualIp), ImGuiInputTextFlags_EnterReturnsTrue);
+        const float manualBtnW = ui::buttonWidth("Connect##manual", 96 * s);
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - manualBtnW - ImGui::GetStyle().ItemSpacing.x);
+        ImGui::PushFont(ui::mono());
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10 * s, std::round((ui::controlHeight() - ui::mono()->FontSize) * 0.5f)));
+        bool enterIp = ImGui::InputTextWithHint("##ManualIP", "192.168.1.20", m_manualIp, sizeof(m_manualIp), ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::PopStyleVar();
+        ImGui::PopFont();
         ImGui::SameLine();
-        if ((modernButton("Connect##manual", ImVec2(-FLT_MIN, 0), ButtonTone::Primary) || enterIp) && strlen(m_manualIp) > 0) {
+        if ((modernButton("Connect##manual", ImVec2(manualBtnW, ui::controlHeight()), ButtonTone::Primary) || enterIp) && strlen(m_manualIp) > 0) {
             std::string connectIp(m_manualIp);
             std::string ser = popupSerial;
             ImGui::CloseCurrentPopup();
@@ -2557,7 +2606,7 @@ void App::render() {
 
         // Switch back to ADB forward
         if (m_device.isDirectConnection()) {
-            if (modernButton("Switch to ADB Forward", ImVec2(-1, 0))) {
+            if (modernButton("Switch to ADB Forward", ImVec2(ImGui::GetContentRegionAvail().x, ui::controlHeight()))) {
                 std::string ser = popupSerial;
                 ImGui::CloseCurrentPopup();
                 postAsync("Switching to ADB Forward...", [this, ser]() {
@@ -2644,7 +2693,7 @@ bool App::wantsHighFps() {
         if (value > 0.001f && value < 0.999f) return true;
     }
 
-    if (m_asyncBusy.load() || m_pollBusy.load() || m_tetheringInProgress.load())
+    if (m_asyncBusy.load() || m_localDeletes.load() > 0 || m_pollBusy.load() || m_tetheringInProgress.load())
         return true;
 
     if (m_compareEnabled && m_compareDirty)
@@ -2683,13 +2732,12 @@ void App::renderCompareToolbar() {
     const float textY = std::round(origin.y + (h - line) * 0.5f);
     float x = origin.x;
 
-    ImFont* bold = ui::semiboldFont ? ui::semiboldFont : ImGui::GetFont();
-    draw->AddText(bold, ImGui::GetFontSize(), ImVec2(x, textY), theme.color(theme.text), "Compare");
-    x += bold->CalcTextSizeA(ImGui::GetFontSize(), FLT_MAX, 0, "Compare").x + 16 * s;
+    (void)textY;
+    x += ui::drawCaption(ImVec2(x, std::round(origin.y + (h - ui::caption()->FontSize) * 0.5f)), "Compare", theme.color(ui::tok().text2), 0.08f) + 14 * s;
 
     const char* modes[] = { "Both", "Left", "Right" };
     const CompareHighlightMode values[] = { CompareHighlightMode::Both, CompareHighlightMode::LeftOnly, CompareHighlightMode::RightOnly };
-    const float modeW = std::max(64 * s, ImGui::CalcTextSize("Right").x + 28 * s);
+    const float modeW = std::round(std::max(60 * s, ui::medium()->CalcTextSizeA(ui::medium()->FontSize, FLT_MAX, 0, "Right").x + 24 * s));
     for (int i = 0; i < 3; ++i) {
         ImGui::SetCursorScreenPos(ImVec2(x, origin.y));
         ImGui::PushID(i);
@@ -2717,7 +2765,7 @@ void App::renderCompareToolbar() {
 
     // Right side: recheck and close
     const float closeW = h;
-    const float recheckW = ImGui::CalcTextSize("Recheck").x + 48 * s;
+    const float recheckW = std::round(ui::medium()->CalcTextSizeA(ui::medium()->FontSize, FLT_MAX, 0, "Recheck").x + 15 * s + 7 * s + 20 * s);
     float right = origin.x + width;
     ImGui::SetCursorScreenPos(ImVec2(right - closeW, origin.y));
     if (ui::button("##CloseCompare", ui::Icon::Close, ui::Appearance::Quiet, ImVec2(closeW, h), "Stop comparing")) {
@@ -2740,8 +2788,8 @@ void App::renderCompareToolbar() {
     // Result counts
     struct Count { const char* label; int value; ImVec4 ink; };
     std::vector<Count> counts = {
-        {"Only left", m_compareMissingLeftCount, theme.blue},
-        {"Only right", m_compareMissingRightCount, theme.blue},
+        {"Only left", m_compareMissingLeftCount, theme.gold},
+        {"Only right", m_compareMissingRightCount, theme.gold},
     };
     if (m_compareContentEnabled) {
         counts.push_back({"Size differs", m_compareSizeMismatchCount, theme.gold});
@@ -2751,14 +2799,11 @@ void App::renderCompareToolbar() {
     }
     for (const auto& count : counts) {
         const std::string label = std::string(count.label) + " " + std::to_string(count.value);
-        const float w = ImGui::CalcTextSize(label.c_str()).x + 16 * s;
-        if (x + w > right) break;
-        ImVec4 fill = count.ink; fill.w = count.value > 0 ? 0.14f : 0.06f;
-        const float ph = std::round(line + 8 * s);
-        const float py = std::round(origin.y + (h - ph) * 0.5f);
-        draw->AddRectFilled(ImVec2(x, py), ImVec2(x + w, py + ph), theme.color(fill), 4 * s);
-        draw->AddText(ImVec2(x + 8 * s, std::round(py + (ph - line) * 0.5f)), theme.color(count.value > 0 ? count.ink : theme.muted), label.c_str());
-        x += w + 6 * s;
+        const ImVec2 size = ui::badgeSize(label.c_str());
+        if (x + size.x > right) break;
+        ui::drawBadge(ImVec2(x, std::round(origin.y + (h - size.y) * 0.5f)), label.c_str(), count.value > 0 ? count.ink : theme.muted,
+            ui::alpha(count.value > 0 ? count.ink : theme.muted, count.value > 0 ? 0.14f : 0.07f));
+        x += size.x + 6 * s;
     }
     if (m_compareContentEnabled && m_compareContentBusy && x + 80 * s < right)
         draw->AddText(ImVec2(x + 4 * s, textY), theme.color(theme.muted), "Hashing");
@@ -2916,10 +2961,12 @@ void App::removeFavoritePath(int index) {
 }
 
 void App::renderFavoritesBar(FilePanel& panel, PanelSide side) {
-    const float scale = ui::scale();
+    (void)side;
+    const float s = ui::scale();
+    const float h = std::round(24 * s);
     bool favorite = isFavoritePath(panel);
     if (ui::button("##FavoriteFolder", ui::Icon::Star,
-        favorite ? ui::Appearance::Selected : ui::Appearance::Quiet, ImVec2(26*scale,26*scale),
+        favorite ? ui::Appearance::Selected : ui::Appearance::Quiet, ImVec2(h, h),
         favorite ? "Remove folder from favorites" : "Add folder to favorites")) {
         if (favorite) {
             for (int i=0; i<(int)m_prefs.favoritePaths.size(); ++i) {
@@ -2950,17 +2997,20 @@ void App::renderFavoritesBar(FilePanel& panel, PanelSide side) {
             shortcuts.push_back({folder,root+"/"+folder});
         shortcuts.push_back({"/","/"});
     }
+    const float gap = std::round(4 * s);
     for (size_t i=0; i<shortcuts.size(); ++i) {
         const auto& link=shortcuts[i];
-        ImGui::SameLine(0,5*scale);
-        float width=ImGui::CalcTextSize(link.label.c_str()).x+22*scale;
-        if (width+30*scale>ImGui::GetContentRegionAvail().x) {
-            if (ui::button("##MoreShortcuts",ui::Icon::Down,ui::Appearance::Quiet,ImVec2(26*scale,26*scale),"More folder shortcuts"))
+        ImGui::SameLine(0,gap);
+        const float width=ui::chipWidth(link.label.c_str());
+        const bool lastOne = i + 1 == shortcuts.size();
+        if (width+(lastOne?0:h+gap)>ImGui::GetContentRegionAvail().x) {
+            if (ui::button("##MoreShortcuts",ui::Icon::Down,ui::Appearance::Quiet,ImVec2(h,h),"More folder shortcuts"))
                 ImGui::OpenPopup("##FolderShortcutMenu");
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6*s, 6*s));
             if (ImGui::BeginPopup("##FolderShortcutMenu")) {
                 for (size_t j=i; j<shortcuts.size(); ++j) {
                     ImGui::PushID((int)j);
-                    if (ImGui::MenuItem(shortcuts[j].label.c_str())) navigateToDirectory(panel,shortcuts[j].path);
+                    if (ui::menuItem(shortcuts[j].label.c_str())) navigateToDirectory(panel,shortcuts[j].path);
                     ui::tooltip(shortcuts[j].path.c_str());
                     if (shortcuts[j].favoriteIndex>=0 && ImGui::IsItemClicked(ImGuiMouseButton_Right))
                         removeFavoritePath(shortcuts[j].favoriteIndex);
@@ -2968,6 +3018,7 @@ void App::renderFavoritesBar(FilePanel& panel, PanelSide side) {
                 }
                 ImGui::EndPopup();
             }
+            ImGui::PopStyleVar();
             break;
         }
         ImGui::PushID((int)i);
@@ -2975,7 +3026,8 @@ void App::renderFavoritesBar(FilePanel& panel, PanelSide side) {
         while (linkPath.size()>1 && (linkPath.back()=='\\'||linkPath.back()=='/')) linkPath.pop_back();
         while (currentPath.size()>1 && (currentPath.back()=='\\'||currentPath.back()=='/')) currentPath.pop_back();
         const bool here=_stricmp(linkPath.c_str(),currentPath.c_str())==0;
-        if (ui::button(link.label.c_str(),ui::Icon::None,here?ui::Appearance::Selected:ui::Appearance::Secondary,ImVec2(width,24*scale),link.path.c_str()))
+        std::string hint = link.path + (link.favoriteIndex >= 0 ? "\nRight-click to remove from favorites" : "");
+        if (ui::chip(link.label.c_str(),here,h,hint.c_str()))
             navigateToDirectory(panel,link.path);
         if (link.favoriteIndex>=0 && ImGui::IsItemClicked(ImGuiMouseButton_Right)) removeFavoritePath(link.favoriteIndex);
         ImGui::PopID();
@@ -3124,18 +3176,48 @@ void App::startCompareHashCheck(const std::string& signature) {
 }
 
 void App::renderDeviceBar() {
-    ImGui::SetNextWindowSize(ImVec2(470*ui::scale(),580*ui::scale()),ImGuiCond_FirstUseEver);
-    if(!ImGui::Begin("Advanced connection controls",&m_showDeviceSettings)) {ImGui::End();return;}
+    const float s=ui::scale();
+    const ui::Tokens& tk=ui::tok();
+    {
+        const ImGuiViewport* vp=ImGui::GetMainViewport();
+        ImGui::SetNextWindowPos(vp->GetCenter(),ImGuiCond_Appearing,ImVec2(0.5f,0.5f));
+        ImGui::SetNextWindowSize(ImVec2(std::min(480*s,vp->WorkSize.x-32*s),std::min(560*s,vp->WorkSize.y-32*s)),ImGuiCond_Appearing);
+        ImGui::SetNextWindowSizeConstraints(ImVec2(std::min(400*s,vp->WorkSize.x),std::min(300*s,vp->WorkSize.y)),vp->WorkSize);
+    }
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(20*s,18*s));
+    const bool barOpen=ImGui::Begin("Advanced connection controls",&m_showDeviceSettings);
+    ImGui::PopStyleVar();
+    if(!barOpen) {ImGui::End();return;}
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,ImVec2(8*s,10*s));
+    struct BarEnd{~BarEnd(){ImGui::PopStyleVar();}} barEnd;
+    const float labelColW=std::round(96*s);
+    const float rowH=ui::controlHeight();
+    // Label column on the left; positions the cursor where the row's control starts.
+    auto rowLabel=[&](const char* label){
+        const ImVec2 p=ImGui::GetCursorScreenPos();
+        ui::drawCaption(ImVec2(p.x,std::round(p.y+(rowH-ui::caption()->FontSize)*0.5f)),label,ui::col(tk.dim));
+        ImGui::SetCursorScreenPos(ImVec2(p.x+labelColW,p.y));
+        return p;
+    };
+    ImGui::PushStyleColor(ImGuiCol_Text,tk.muted);
     ImGui::TextWrapped("These controls manage the primary ADB connection. Per-device stream settings are in Device details.");
-    ImGui::Spacing();
+    ImGui::PopStyleColor();
+    {
+        const float ly=std::round(ImGui::GetCursorScreenPos().y);
+        ImGuiWindow* win=ImGui::GetCurrentWindow();
+        ImGui::GetWindowDrawList()->AddLine(ImVec2(win->Pos.x,ly),ImVec2(win->Pos.x+win->Size.x,ly),ui::col(tk.border));
+        ImGui::Dummy(ImVec2(1,2*s));
+    }
     if (m_device.getAdbPath().empty()) {
-        ImGui::TextColored(ImVec4(1,0.3f,0.3f,1), "ADB not found!");
-        ImGui::SameLine(); ImGui::TextDisabled("Extract the full ZIP or add Android SDK Platform Tools to PATH");
+        ImGui::PushStyleColor(ImGuiCol_Text,tk.red);
+        ImGui::TextUnformatted("ADB not found");
+        ImGui::PopStyleColor();
+        ImGui::PushStyleColor(ImGuiCol_Text,tk.muted);
+        ImGui::TextWrapped("Extract the full ZIP or add Android SDK Platform Tools to PATH.");
+        ImGui::PopStyleColor();
     } else {
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(m_theme.gradientPrimary, "DEVICE");
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(300);
+        rowLabel("Device");
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
 
         // Snapshot under lock to avoid race with poll thread
         std::vector<DeviceInfo> devSnap;
@@ -3178,7 +3260,9 @@ void App::renderDeviceBar() {
         }
 
         if (devSnap.empty()) {
-            ImGui::TextColored(ImVec4(1,0.6f,0.2f,1), "No device connected");
+            const ImVec2 p=ImGui::GetCursorScreenPos();
+            ImGui::GetWindowDrawList()->AddText(ImVec2(p.x,std::round(p.y+(rowH-ImGui::GetFontSize())*0.5f)),ui::col(tk.gold),"No device connected");
+            ImGui::Dummy(ImVec2(1,rowH));
         } else {
             std::vector<int> physicalDeviceIndices;
             std::map<std::string, int> physicalIndex;
@@ -3218,7 +3302,7 @@ void App::renderDeviceBar() {
                         physicalIdentity(deviceSession(0).serial) == physicalIdentity(devSnap[i].serial);
                     if (devSnap[i].state != "device") {
                         label += " [" + devSnap[i].state + "]";
-                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1,0.5f,0.5f,1));
+                        ImGui::PushStyleColor(ImGuiCol_Text, ui::semantic(ImVec4(1,0.5f,0.5f,1)));
                     }
                     if (ImGui::Selectable(label.c_str(), itemIsPrimary)) {
                         std::string selectedSerial = devSnap[i].serial;
@@ -3242,55 +3326,50 @@ void App::renderDeviceBar() {
                 ImGui::EndCombo();
             }
             if (selSnap >= 0 && selSnap < (int)devSnap.size() && devSnap[selSnap].state == "device") {
-                ImGui::SameLine();
-
-                // Show connection mode - detect actual transport
-                ImGui::AlignTextToFramePadding();
-                if (m_device.isServerRunning()) {
-                    bool primaryUsesWifi = m_device.isDirectConnection() || isWifiSerial(devSnap[selSnap].serial);
-                    if (m_dualChannelAvailable) {
-                        if (m_activeChannelCount >= 4)
-                            ImGui::TextColored(ImVec4(0.3f,1,0.5f,1), "%d channels", m_activeChannelCount);
-                        else if (primaryUsesWifi)
-                            ImGui::TextColored(ImVec4(0.3f,0.8f,1,1), "WiFi (%d channels)", m_activeChannelCount);
-                        else if (m_secondaryChannelType == "USB")
-                            ImGui::TextColored(ImVec4(0.3f,1,0.5f,1), "USB (dual)");
-                        else
-                            ImGui::TextColored(ImVec4(0.3f,1,0.5f,1), "USB + %s", m_secondaryChannelType.c_str());
-                    } else if (primaryUsesWifi) {
-                        ImGui::TextColored(ImVec4(0.3f,0.8f,1,1), "WiFi");
-                    } else {
-                        ImGui::TextColored(ImVec4(0.7f,0.7f,0.7f,1), "USB");
-                    }
-                } else {
-                    ImGui::TextColored(ImVec4(1,0.6f,0.2f,1), "Connecting...");
+                // Transport row: what the primary connection actually uses.
+                {
+                    const ImVec2 p=rowLabel("Transport");
+                    std::string transport; ImVec4 ink=tk.muted;
+                    if (m_device.isServerRunning()) {
+                        bool primaryUsesWifi = m_device.isDirectConnection() || isWifiSerial(devSnap[selSnap].serial);
+                        if (m_dualChannelAvailable) {
+                            if (m_activeChannelCount >= 4) { transport = std::to_string(m_activeChannelCount) + " CHANNELS"; ink = tk.green; }
+                            else if (primaryUsesWifi) { transport = "WIFI, " + std::to_string(m_activeChannelCount) + " CHANNELS"; ink = tk.blue; }
+                            else if (m_secondaryChannelType == "USB") { transport = "USB DUAL"; ink = tk.green; }
+                            else { transport = "USB + " + m_secondaryChannelType; ink = tk.green; }
+                        } else if (primaryUsesWifi) { transport = "WIFI"; ink = tk.blue; }
+                        else { transport = "USB"; ink = tk.text2; }
+                    } else { transport = "CONNECTING"; ink = tk.gold; }
+                    for (char& c : transport) c = (char)std::toupper((unsigned char)c);
+                    const ImVec2 bs=ui::badgeSize(transport.c_str(),true);
+                    ui::drawBadge(ImVec2(p.x+labelColW,std::round(p.y+(rowH-bs.y)*0.5f)),transport.c_str(),ink,ui::alpha(ink,0.13f),true);
+                    ImGui::SetCursorScreenPos(p);
+                    ImGui::Dummy(ImVec2(labelColW+bs.x,rowH));
                 }
 
                 auto drawPipeSelector = [&](const char* label, const char* id, int& value) -> bool {
                     bool changed = false;
-                    // Keep this group on the same frame height as the device selector and
-                    // checkbox controls. Only its horizontal padding is compact.
-                    ImGui::AlignTextToFramePadding();
-                    ImGui::TextUnformatted(label);
+                    const ImVec2 p=rowLabel(label);
+                    const float avail=ImGui::GetContentRegionAvail().x;
+                    const float gap=std::round(4*s);
+                    const float item=std::round(std::min(56*s,(avail-gap*3)/4));
                     for (int pipes = 1; pipes <= 4; pipes++) {
-                        ImGui::SameLine(0, 3);
+                        ImGui::SetCursorScreenPos(ImVec2(p.x+labelColW+(pipes-1)*(item+gap),p.y));
                         bool selected = (value == pipes);
                         std::string btn = "x" + std::to_string(pipes) + "##" + id + std::to_string(pipes);
-                        const float pipeButtonWidth = ImGui::CalcTextSize("x4").x +
-                            ImGui::GetStyle().FramePadding.x * 1.56f;
-                        bool pressed = modernButton(btn.c_str(), ImVec2(pipeButtonWidth, 0),
-                            selected ? ButtonTone::Primary : ButtonTone::Secondary);
+                        bool pressed = ui::button(btn.c_str(), ui::Icon::None, selected ? ui::Appearance::Selected : ui::Appearance::Secondary, ImVec2(item,rowH));
                         if (pressed && value != pipes) {
                             value = pipes;
                             changed = true;
                         }
                     }
+                    ImGui::SetCursorScreenPos(p);
+                    ImGui::Dummy(ImVec2(labelColW+4*item+3*gap,rowH));
                     return changed;
                 };
 
                 // Pipe controls, directly visible for quick tuning
                 auto& devicePipes = m_prefs.pipePreferencesFor(devSnap[selSnap].serial);
-                ImGui::Spacing();
                 {
                     if (drawPipeSelector("USB", "usbdevbar", devicePipes.usbPipeCount)) {
                         m_prefs.save();
@@ -3300,7 +3379,6 @@ void App::renderDeviceBar() {
                     if (ImGui::IsItemHovered())
                         ImGui::SetTooltip("Parallel ADB connections over USB. Higher values can improve throughput on fast devices.\nApplies on next device reconnect or transfer channel setup.");
                 }
-                ImGui::Spacing();
                 {
                     if (drawPipeSelector("WiFi", "wifidevbar", devicePipes.wifiPipeCount)) {
                         m_prefs.save();
@@ -3311,16 +3389,26 @@ void App::renderDeviceBar() {
                         ImGui::SetTooltip("Parallel direct TCP connections over WiFi. Higher values can help WiFi 6/7 devices.\nApplies on next device reconnect or transfer channel setup.");
                 }
 
-                ImGui::Spacing();
                 {
                     int slot = m_deviceSessions.find(deviceIdentity(devSnap[selSnap].serial));
-                    if (slot >= 0) renderDeviceRootButton(slot);
+                    if (slot >= 0) {
+                        const ImVec2 p=rowLabel("Root");
+                        ImGui::SetCursorScreenPos(ImVec2(p.x+labelColW,std::round(p.y+(rowH-22*s)*0.5f)));
+                        renderDeviceRootButton(slot);
+                        ImGui::SetCursorScreenPos(p);
+                        ImGui::Dummy(ImVec2(labelColW,rowH));
+                    }
+                }
+                {
+                    const float ly=std::round(ImGui::GetCursorScreenPos().y);
+                    ImGuiWindow* win=ImGui::GetCurrentWindow();
+                    ImGui::GetWindowDrawList()->AddLine(ImVec2(win->Pos.x,ly),ImVec2(win->Pos.x+win->Size.x,ly),ui::col(tk.divider));
+                    ImGui::Dummy(ImVec2(1,2*s));
                 }
 
                 // WiFi auto-connect toggle
-                ImGui::Spacing();
                 bool wifiAuto = m_prefs.wifiAutoConnect;
-                if (ui::checkbox("WiFi Auto##devbar", &wifiAuto)) {
+                if (ui::checkbox("WiFi auto-connect##devbar", &wifiAuto)) {
                     m_prefs.wifiAutoConnect = wifiAuto;
                     m_prefs.save();
                     if (!wifiAuto) {
@@ -3337,9 +3425,8 @@ void App::renderDeviceBar() {
                     ImGui::SetTooltip("Automatically set up WiFi for dual-channel transfers\nwhen this device connects via USB");
 
                 // Keep awake toggle (uses a wakelock held by a background adb shell process)
-                ImGui::Spacing();
                 bool keepAwake = m_keepAwake;
-                if (ui::checkbox("Keep Awake##devbar", &keepAwake)) {
+                if (ui::checkbox("Keep device awake##devbar", &keepAwake)) {
                     std::string serial = devSnap[selSnap].serial;
                     std::string adbPath = m_device.getAdbPath();
                     if (keepAwake && !m_keepAwake) {
@@ -3397,14 +3484,8 @@ void App::renderDeviceBar() {
 
                 // Disconnect button for WiFi devices
                 if (isWifiSerial(devSnap[selSnap].serial)) {
-                    ImGui::Spacing();
-                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.5f, 0.15f, 0.15f, 1));
-                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.7f, 0.2f, 0.2f, 1));
-                    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
-                        ImVec2(ImGui::GetStyle().FramePadding.x * 0.78f,
-                            ImGui::GetStyle().FramePadding.y));
-                    bool disconnectPressed = modernButton("Disconnect##wifi");
-                    ImGui::PopStyleVar();
+                    ImGui::Dummy(ImVec2(1,4*s));
+                    bool disconnectPressed = ui::button("Disconnect##wifi", ui::Icon::Close, ui::Appearance::Danger);
                     if (disconnectPressed) {
                         std::string serial = devSnap[selSnap].serial;
                         // Kill wakelock process if active (will auto-release on device)
@@ -3421,7 +3502,6 @@ void App::renderDeviceBar() {
                             m_statusTime = std::chrono::steady_clock::now();
                         });
                     }
-                    ImGui::PopStyleColor(2);
                 }
             }
         }
@@ -3614,7 +3694,7 @@ void App::renderConnectionActivity() {
         }
         if (chipHovered) {
             ImGui::BeginTooltip();
-            ImGui::TextColored(m_theme.gradientPrimary, "Click to show connection cards");
+            ImGui::TextColored(ui::tok().accent, "Click to show connection cards");
             ImGui::Separator();
             for (const auto& card : cards) {
                 ImGui::BulletText("%s", card.name.c_str());
@@ -3739,11 +3819,11 @@ void App::renderPanel(FilePanel& panel, PanelSide side) {
         ImGui::BeginDisabled();
         renderPaneNavigation(panel);
         ImGui::EndDisabled();
-        if (ImGui::BeginTable("##OpeningDeviceFiles", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+        if (ImGui::BeginTable("##OpeningDeviceFiles", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_PadOuterX | ImGuiTableFlags_SizingStretchProp)) {
             ImGui::TableSetupColumn("Name");
             ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, 66 * ui::scale());
             ImGui::TableSetupColumn("Modified", ImGuiTableColumnFlags_WidthFixed, 128 * ui::scale());
-            ImGui::TableHeadersRow();
+            ui::tableHeaderRow();
             ImGui::EndTable();
         }
         ImGui::Spacing();
@@ -3781,23 +3861,34 @@ void App::renderPanel(FilePanel& panel, PanelSide side) {
 
     renderPaneNavigation(panel);
 
-    // Keep search, refresh and folder shortcuts on consistent baselines.
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,ImVec2(32*ui::scale(),7*ui::scale()));
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding,9*ui::scale());
-    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x-32*ui::scale());
-    const ImVec2 filterPosition=ImGui::GetCursorScreenPos();
-    ImGui::InputTextWithHint(("##Filter" + std::string(label)).c_str(),
-        "Filter this folder, e.g. *.mp4", panel.searchFilter, sizeof(panel.searchFilter));
-    ui::icon(ui::Icon::Search,ImVec2(filterPosition.x+10*ui::scale(),filterPosition.y+(ImGui::GetItemRectSize().y-15*ui::scale())*0.5f),
-        15*ui::scale(),ImGui::GetColorU32(ImGuiCol_TextDisabled));
-    ImGui::PopStyleVar(2);
-    ImGui::SameLine(0,4*ui::scale());
-    if(ui::button("##RefreshFolder",ui::Icon::Refresh,ui::Appearance::Quiet,ImVec2(28*ui::scale(),28*ui::scale()),"Refresh folder"))panel.needsRefresh=true;
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(0,0));
-    ImGui::BeginChild("##FolderShortcuts",ImVec2(0,ui::controlHeight(26)),ImGuiChildFlags_None,ImGuiWindowFlags_NoScrollbar);
-    renderFavoritesBar(panel, side);
-    ImGui::EndChild();
-    ImGui::PopStyleVar();
+    // Folder shortcuts on the left, filter field on the right, hairline below.
+    {
+        const float s = ui::scale();
+        const ui::Tokens& t = ui::tok();
+        const ImVec2 rowMin = ImGui::GetCursorScreenPos();
+        const float rowW = ImGui::GetContentRegionAvail().x;
+        const float rowH = std::round(24 * s) + std::round(10 * s);
+        const float filterW = std::round(std::clamp(rowW * 0.32f, 110 * s, 200 * s));
+        const float filterX = rowMin.x + rowW - std::round(10 * s) - filterW;
+        ImGui::SetCursorScreenPos(ImVec2(rowMin.x + std::round(10 * s), rowMin.y));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+        ImGui::BeginChild("##FolderShortcuts", ImVec2(std::max(1.0f, filterX - rowMin.x - std::round(18 * s)), std::round(24 * s)), ImGuiChildFlags_None,
+            ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoBackground);
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar();
+        renderFavoritesBar(panel, side);
+        ImGui::EndChild();
+        ui::PanelStyle filterStyle(m_resolvedLightTheme);
+        ImGui::PushFont(ui::mono());
+        filterStyle.search((std::string("##Filter") + label).c_str(), "Filter *.mp4", panel.searchFilter, sizeof(panel.searchFilter),
+            ImVec2(filterX, rowMin.y), filterW, ui::Icon::Search, std::round(26 * s));
+        ImGui::PopFont();
+        ui::tooltip("Filter this folder, e.g. *.mp4");
+        ImGui::GetWindowDrawList()->AddLine(ImVec2(rowMin.x, rowMin.y + rowH - 1), ImVec2(rowMin.x + rowW, rowMin.y + rowH - 1), ui::col(t.border));
+        ImGui::SetCursorScreenPos(ImVec2(rowMin.x, rowMin.y + rowH));
+        ImGui::Dummy(ImVec2(rowW, 0));
+    }
 
     // Ctrl+A — select all
     if (ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows) &&
@@ -3806,18 +3897,19 @@ void App::renderPanel(FilePanel& panel, PanelSide side) {
         for (int i = 0; i < panel.entryCount(); i++) panel.selectedIndices.insert(i);
     }
 
-    ImGuiTableFlags tf = ImGuiTableFlags_Resizable | ImGuiTableFlags_Hideable | ImGuiTableFlags_RowBg |
+    ImGuiTableFlags tf = ImGuiTableFlags_Resizable | ImGuiTableFlags_Hideable | ImGuiTableFlags_RowBg | ImGuiTableFlags_PadOuterX |
                           ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_Sortable;
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * directoryContentAlpha);
-    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(10*ui::scale(),(m_prefs.compactRows?3.0f:6.0f)*ui::scale()));
-    ImVec2 tableSize(0,std::max(40.0f,ImGui::GetContentRegionAvail().y-std::max(30*ui::scale(),ImGui::GetFontSize()+14*ui::scale())));
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(std::round(10*ui::scale()),(m_prefs.compactRows?4.0f:6.5f)*ui::scale()));
+    ImGui::PushStyleColor(ImGuiCol_TableRowBgAlt, ui::tok().light ? ImVec4(0,0,0,0.022f) : ui::alpha(ui::tok().zebra, 1.0f));
+    ImVec2 tableSize(0,std::max(40.0f,ImGui::GetContentRegionAvail().y-std::round(28*ui::scale())));
     if (ImGui::BeginTable(("##FilesV2" + std::string(label)).c_str(), 3, tf, tableSize)) {
         ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_DefaultSort, 1.0f);
-        ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, 66*ui::textScale());
-        ImGui::TableSetupColumn("Modified", ImGuiTableColumnFlags_WidthFixed, 128*ui::textScale());
+        ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, std::round(ui::textSize(ui::mono(), ui::mono()->FontSize, "000.0 MB").x + 4*ui::scale()));
+        ImGui::TableSetupColumn("Modified", ImGuiTableColumnFlags_WidthFixed, std::round(ui::textSize(ui::mono(), ui::mono()->FontSize, "0000-00-00 00:00").x + 4*ui::scale()));
         ImGui::TableSetColumnEnabled(2,ImGui::GetWindowWidth()>420*ui::textScale());
         ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableHeadersRow();
+        ui::tableHeaderRow(1u << 1);
 
         // Handle sort specs
         if (ImGuiTableSortSpecs* specs = ImGui::TableGetSortSpecs()) {
@@ -3863,8 +3955,15 @@ void App::renderPanel(FilePanel& panel, PanelSide side) {
         }
         if (!atRoot) {
             ImGui::TableNextRow(); ImGui::TableNextColumn();
-            if (ImGui::Selectable("   ..##up", false, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick))
-                if (ImGui::IsMouseDoubleClicked(0)) navigateUp(panel);
+            {
+                const ImVec2 upPos = ImGui::GetCursorScreenPos();
+                if (ImGui::Selectable("##up", false, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick))
+                    if (ImGui::IsMouseDoubleClicked(0)) navigateUp(panel);
+                ui::tooltip("Double-click to go up one folder");
+                const float g = std::round(15*ui::scale());
+                ui::icon(ui::Icon::Back, ImVec2(upPos.x, std::round(upPos.y + (ImGui::GetFontSize() - g) * 0.5f)), g, ui::col(ui::tok().dim));
+                ImGui::GetWindowDrawList()->AddText(ImVec2(upPos.x + g + std::round(9*ui::scale()), upPos.y), ui::col(ui::tok().muted), "..");
+            }
             ImGui::TableNextColumn(); ImGui::TableNextColumn();
         }
 
@@ -3916,15 +4015,15 @@ void App::renderPanel(FilePanel& panel, PanelSide side) {
             bool compareHighlight = isCompareHighlighted(panel, side, i);
             if (contentState == CompareContentState::SizeMismatch ||
                 contentState == CompareContentState::HashMismatch) {
-                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, IM_COL32(110, 34, 34, 155));
+                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, ui::col(ui::alpha(ui::tok().red, 0.16f)));
             } else if (contentState == CompareContentState::HashError) {
-                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, IM_COL32(90, 52, 115, 150));
+                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, ui::col(ui::alpha(ui::tok().purple, 0.16f)));
             } else if (contentState == CompareContentState::HashMatch) {
-                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, IM_COL32(30, 82, 48, 120));
+                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, ui::col(ui::alpha(ui::tok().green, 0.13f)));
             } else if (contentState == CompareContentState::HashPending) {
-                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, IM_COL32(70, 70, 78, 100));
+                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, ui::col(ui::alpha(ui::tok().muted, 0.12f)));
             } else if (compareHighlight) {
-                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, IM_COL32(122, 92, 18, 150));
+                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, ui::col(ui::alpha(ui::tok().gold, 0.16f)));
             }
             ImGui::TableNextColumn();
 
@@ -3939,8 +4038,7 @@ void App::renderPanel(FilePanel& panel, PanelSide side) {
             if(icon=="[K]")glyph=ui::Icon::Apps;
             if(icon=="[Z]")glyph=ui::Icon::Archive;
             ImVec2 iconPosition = ImGui::GetCursorScreenPos();
-            iconPosition.x += 6*ui::scale();
-            iconPosition.y += (ImGui::GetTextLineHeight()-16*ui::scale())*0.5f;
+            iconPosition.y += std::round((ImGui::GetFontSize()-15*ui::scale())*0.5f);
             std::string compareTag;
             if (contentState == CompareContentState::SizeMismatch) compareTag = " [size diff]";
             else if (contentState == CompareContentState::HashPending) compareTag = " [hashing]";
@@ -3950,16 +4048,16 @@ void App::renderPanel(FilePanel& panel, PanelSide side) {
             std::string sid = "##File" + std::to_string(i);
             float nameWidth = ImGui::GetContentRegionAvail().x - 6*ui::scale();
             ImVec2 textPosition = ImGui::GetCursorScreenPos();
-            textPosition.x += 30*ui::scale();
+            textPosition.x += std::round(24*ui::scale());
 
             bool pushedTextColor = true;
             if (isDir) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_Text));
             else if (contentState == CompareContentState::SizeMismatch ||
-                     contentState == CompareContentState::HashMismatch) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f,0.55f,0.50f,1));
-            else if (contentState == CompareContentState::HashError) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f,0.65f,1.0f,1));
-            else if (contentState == CompareContentState::HashMatch) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f,1.0f,0.68f,1));
-            else if (contentState == CompareContentState::HashPending) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.78f,0.78f,0.84f,1));
-            else if (compareHighlight) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f,0.86f,0.42f,1));
+                     contentState == CompareContentState::HashMismatch) ImGui::PushStyleColor(ImGuiCol_Text, ui::tok().red);
+            else if (contentState == CompareContentState::HashError) ImGui::PushStyleColor(ImGuiCol_Text, ui::semantic(ImVec4(0.95f,0.65f,1.0f,1)));
+            else if (contentState == CompareContentState::HashMatch) ImGui::PushStyleColor(ImGuiCol_Text, ui::semantic(ImVec4(0.55f,1.0f,0.68f,1)));
+            else if (contentState == CompareContentState::HashPending) ImGui::PushStyleColor(ImGuiCol_Text, ui::semantic(ImVec4(0.78f,0.78f,0.84f,1)));
+            else if (compareHighlight) ImGui::PushStyleColor(ImGuiCol_Text, ui::semantic(ImVec4(1.0f,0.86f,0.42f,1)));
             else pushedTextColor = false;
             if (isSel) {
                 ImVec4 selection = ImGui::GetStyleColorVec4(ImGuiCol_CheckMark);
@@ -3972,8 +4070,8 @@ void App::renderPanel(FilePanel& panel, PanelSide side) {
             const bool rowClicked = ImGui::Selectable(sid.c_str(), isSel, sf);
             if (isSel) {
                 const ImVec2 barMin = ImGui::GetItemRectMin(), barMax = ImGui::GetItemRectMax();
-                ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(barMin.x + 1*ui::scale(), barMin.y + 3*ui::scale()),
-                    ImVec2(barMin.x + 4*ui::scale(), barMax.y - 3*ui::scale()), ImGui::GetColorU32(ImGuiCol_CheckMark), 2*ui::scale());
+                ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(std::round(barMin.x), barMin.y),
+                    ImVec2(std::round(barMin.x) + std::max(2.0f, std::round(2*ui::scale())), barMax.y), ImGui::GetColorU32(ImGuiCol_CheckMark));
             }
             if (rowClicked) {
                 ImGuiIO& io = ImGui::GetIO();
@@ -3992,18 +4090,8 @@ void App::renderPanel(FilePanel& panel, PanelSide side) {
                         appendPathSeparator(np, sep[0]);
                         np += name;
                         navigateToDirectory(panel, np);
-                    } else if (endsWithCI(name, ".mcraw") && !panel.isAndroid) {
-                        // Windows side: mount MCRAW via ProjFS and navigate to mount point
-                        std::string mcrawFullPath = panel.currentPath;
-                        appendPathSeparator(mcrawFullPath, '\\');
-                        mcrawFullPath += name;
-                        requestMcrawMount(panel, mcrawFullPath);
-                    } else if (endsWithCI(name, ".mcraw") && panel.isAndroid) {
-                        // Android side: navigate into MCRAW as virtual directory (protocol-based)
-                        std::string np = panel.currentPath;
-                        appendPathSeparator(np, '/');
-                        np += name;
-                        navigateToDirectory(panel, np);
+                    } else if (endsWithCI(name, ".mcraw")) {
+                        playMcraw(panel, i);
                     } else if (panel.insideMcraw && panel.isAndroid) {
                         // Double-clicked virtual item inside Android MCRAW — pull to temp and open
                         std::string vname = name;
@@ -4090,16 +4178,17 @@ void App::renderPanel(FilePanel& panel, PanelSide side) {
                 ImGui::EndDragDropSource();
             }
 
-            ImVec4 glyphTint = m_resolvedLightTheme ? ImVec4(0.32f,0.45f,0.66f,1) : ImVec4(0.56f,0.71f,0.91f,1);
-            if (isDir) glyphTint = m_resolvedLightTheme ? ImVec4(0.72f,0.50f,0.05f,1) : ImVec4(0.96f,0.77f,0.32f,1);
-            else if (glyph == ui::Icon::Image) glyphTint = m_resolvedLightTheme ? ImVec4(0.05f,0.55f,0.40f,1) : ImVec4(0.43f,0.91f,0.72f,1);
-            else if (glyph == ui::Icon::Video) glyphTint = m_resolvedLightTheme ? ImVec4(0.75f,0.20f,0.45f,1) : ImVec4(0.98f,0.56f,0.77f,1);
-            else if (glyph == ui::Icon::Music) glyphTint = m_resolvedLightTheme ? ImVec4(0.45f,0.30f,0.80f,1) : ImVec4(0.77f,0.71f,0.99f,1);
-            else if (glyph == ui::Icon::Apps) glyphTint = m_resolvedLightTheme ? ImVec4(0.10f,0.55f,0.25f,1) : ImVec4(0.53f,0.94f,0.60f,1);
-            else if (glyph == ui::Icon::Archive) glyphTint = m_resolvedLightTheme ? ImVec4(0.70f,0.40f,0.10f,1) : ImVec4(0.99f,0.73f,0.45f,1);
+            const ui::Tokens& tk = ui::tok();
+            ImVec4 glyphTint = tk.dim;
+            if (isDir) glyphTint = tk.accent;
+            else if (glyph == ui::Icon::Image) glyphTint = tk.green;
+            else if (glyph == ui::Icon::Video) glyphTint = tk.red;
+            else if (glyph == ui::Icon::Music) glyphTint = tk.purple;
+            else if (glyph == ui::Icon::Apps) glyphTint = tk.green;
+            else if (glyph == ui::Icon::Archive) glyphTint = tk.purple;
             ImU32 glyphColor = ImGui::GetColorU32(glyphTint);
-            ui::icon(glyph,iconPosition,16*ui::scale(),glyphColor);
-            ui::drawTextClipped(textPosition,name+compareTag,nameWidth-24*ui::scale(),ImGui::GetColorU32(ImGuiCol_Text));
+            ui::icon(glyph,iconPosition,std::round(15*ui::scale()),glyphColor);
+            ui::drawTextClipped(textPosition,name+compareTag,nameWidth-std::round(20*ui::scale()),ImGui::GetColorU32(ImGuiCol_Text));
             if (isSel) ImGui::PopStyleColor(); // header
             if (pushedTextColor) ImGui::PopStyleColor(); // text
 
@@ -4115,9 +4204,25 @@ void App::renderPanel(FilePanel& panel, PanelSide side) {
             }
 
             ImGui::TableNextColumn();
-            if (!isDir) ImGui::TextDisabled("%s", formatSize(panel.entrySize(i)).c_str());
+            {
+                ImFont* monoFont = ui::mono();
+                const std::string sizeText = isDir ? std::string("\xE2\x80\x94") : formatSize(panel.entrySize(i));
+                const ImVec2 cell = ImGui::GetCursorScreenPos();
+                const float cellW = ImGui::GetContentRegionAvail().x;
+                const float tw = ui::textSize(monoFont, monoFont->FontSize, sizeText.c_str()).x;
+                const float ty = std::round(cell.y + (ImGui::GetFontSize() - monoFont->FontSize) * 0.5f);
+                ImGui::GetWindowDrawList()->AddText(monoFont, monoFont->FontSize, ImVec2(std::round(cell.x + std::max(0.0f, cellW - tw)), ty),
+                    ui::col(isDir ? ui::tok().disabled : ui::tok().muted), sizeText.c_str());
+                ImGui::Dummy(ImVec2(cellW, ImGui::GetFontSize()));
+            }
             ImGui::TableNextColumn();
-            ImGui::TextDisabled("%s", panel.entryDate(i).c_str());
+            {
+                ImFont* monoFont = ui::mono();
+                const ImVec2 cell = ImGui::GetCursorScreenPos();
+                const float ty = std::round(cell.y + (ImGui::GetFontSize() - monoFont->FontSize) * 0.5f);
+                ui::drawTextClipped(ImVec2(cell.x, ty), panel.entryDate(i), ImGui::GetContentRegionAvail().x + 1, ui::col(ui::tok().muted), monoFont->FontSize, monoFont);
+                ImGui::Dummy(ImVec2(ImGui::GetContentRegionAvail().x, ImGui::GetFontSize()));
+            }
 
             // Record row extent for rubber-band
             float rowYMax = ImGui::GetCursorScreenPos().y;
@@ -4142,17 +4247,17 @@ void App::renderPanel(FilePanel& panel, PanelSide side) {
             m_lastFocusedPanel = &panel;
             ImGui::OpenPopup("##BgContextMenu");
         }
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10*ui::scale(), 10*ui::scale()));
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10*ui::scale(), 9*ui::scale()));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6*ui::scale(), 6*ui::scale()));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8*ui::scale(), 5*ui::scale()));
         if (ImGui::BeginPopup("##BgContextMenu")) {
             if (m_contextPanel == &panel) {
-                if (ImGui::MenuItem("New Folder...")) {
+                if (ui::menuItem("New Folder...")) {
                     memset(m_newFolderName, 0, sizeof(m_newFolderName));
                     m_contextPanel = &panel; m_showNewFolderPopup = true;
                 }
                 if (!m_clipboardPaths.empty()) {
                     const char* pasteLabel = m_clipboardCut ? "Move here" : "Paste";
-                    if (ImGui::MenuItem(pasteLabel, "Ctrl+V")) {
+                    if (ui::menuItem(pasteLabel, "Ctrl+V")) {
                         performClipboardPaste(panel);
                     }
                 }
@@ -4169,14 +4274,14 @@ void App::renderPanel(FilePanel& panel, PanelSide side) {
         const float hoverEase = hoverProgress * hoverProgress * (3.0f - 2.0f * hoverProgress);
         ImDrawList* hoverDraw = ImGui::GetWindowDrawList();
         if (panel.hoveredEntryIndex != -1) {
-            ImVec4 hoverTint = ImGui::GetStyleColorVec4(ImGuiCol_CheckMark);
-            hoverTint.w = 0.08f * hoverEase;
-            hoverDraw->AddRectFilled(panel.hoveredRowMin, panel.hoveredRowMax, ImGui::GetColorU32(hoverTint), 6*ui::scale());
+            ImVec4 hoverTint = ui::tok().light ? ImVec4(0,0,0,0.05f) : ImVec4(1,1,1,0.045f);
+            hoverTint.w *= hoverEase;
+            hoverDraw->AddRectFilled(panel.hoveredRowMin, panel.hoveredRowMax, ImGui::GetColorU32(hoverTint), 0);
         }
         if (hoverProgress < 1.0f && panel.previousHoveredRowMax.y > panel.previousHoveredRowMin.y) {
-            ImVec4 fadeTint = ImGui::GetStyleColorVec4(ImGuiCol_CheckMark);
-            fadeTint.w = 0.08f * (1.0f - hoverEase);
-            hoverDraw->AddRectFilled(panel.previousHoveredRowMin, panel.previousHoveredRowMax, ImGui::GetColorU32(fadeTint), 6*ui::scale());
+            ImVec4 fadeTint = ui::tok().light ? ImVec4(0,0,0,0.05f) : ImVec4(1,1,1,0.045f);
+            fadeTint.w *= (1.0f - hoverEase);
+            hoverDraw->AddRectFilled(panel.previousHoveredRowMin, panel.previousHoveredRowMax, ImGui::GetColorU32(fadeTint), 0);
         }
 
         // --- Rubber-band (lasso) selection ---
@@ -4219,51 +4324,51 @@ void App::renderPanel(FilePanel& panel, PanelSide side) {
                 ImDrawList* dl = ImGui::GetWindowDrawList();
                 dl->AddRectFilled(
                     ImVec2(selMinX, selMinY), ImVec2(selMaxX, selMaxY),
-                    IM_COL32(60, 120, 220, 50));
+                    ui::col(ui::alpha(ui::tok().accent, 0.12f)));
                 dl->AddRect(
                     ImVec2(selMinX, selMinY), ImVec2(selMaxX, selMaxY),
-                    IM_COL32(80, 140, 240, 180));
+                    ui::col(ui::alpha(ui::tok().accent, 0.65f)));
             } else {
                 panel.rubberBandActive = false;
             }
         }
     }
 
+    ImGui::PopStyleColor();
     ImGui::PopStyleVar(2);
     renderPaneFooter(panel);
 }
 
 void App::drawProgressBar(float fraction, const char* overlayText, float height,
                            ImVec4 barColor, ImVec4 bgColor) {
+    (void)bgColor;
+    const ui::Tokens& t = ui::tok();
+    const float s = ui::scale();
     fraction = std::clamp(fraction, 0.0f, 1.0f);
-    if (m_resolvedLightTheme) bgColor = ImGui::GetStyleColorVec4(ImGuiCol_FrameBg);
+    height = std::round(std::max(std::min(height * s, 22 * s), ui::mono()->FontSize + 6 * s));
     ImVec2 size(ImGui::GetContentRegionAvail().x, height);
     ImGui::PushID(overlayText ? overlayText : "");
     ImGui::PushID((int)std::round(height * 10.0f));
     ImGui::InvisibleButton("##ModernProgress", size);
     ImVec2 mn = ImGui::GetItemRectMin(), mx = ImGui::GetItemRectMax();
+    mn = ImVec2(std::round(mn.x), std::round(mn.y)); mx = ImVec2(std::round(mx.x), std::round(mx.y));
     ImGui::PopID();
     ImGui::PopID();
     ImDrawList* draw = ImGui::GetWindowDrawList();
-    float rounding = std::min(ImGui::GetStyle().FrameRounding, height * 0.5f);
-    draw->AddRectFilled(ImVec2(mn.x, mn.y + 2.0f), ImVec2(mx.x, mx.y + 2.0f),
-        IM_COL32(0, 0, 0, m_resolvedLightTheme ? 22 : 70), rounding);
-    draw->AddRectFilled(mn, mx, ImGui::ColorConvertFloat4ToU32(bgColor), rounding);
+    const float rounding = 3 * s;
+    draw->AddRectFilled(mn, mx, ui::col(t.field), rounding);
+    const ImVec4 fill = ui::alpha(ui::semantic(barColor), 1.0f);
     if (fraction > 0.0f) {
-        ImVec2 fillMax(mn.x + (mx.x - mn.x) * fraction, mx.y);
-        draw->AddRectFilled(mn, fillMax, ImGui::ColorConvertFloat4ToU32(barColor), rounding);
-        ImVec4 highlight(std::min(1.0f, barColor.x + 0.18f), std::min(1.0f, barColor.y + 0.18f),
-            std::min(1.0f, barColor.z + 0.18f), 0.72f);
-        draw->AddLine(ImVec2(mn.x + rounding, mn.y + 1.0f),
-            ImVec2(std::max(mn.x + rounding, fillMax.x - rounding), mn.y + 1.0f),
-            ImGui::ColorConvertFloat4ToU32(highlight), 1.0f);
+        ImVec2 fillMax(std::round(mn.x + (mx.x - mn.x) * fraction), mx.y);
+        draw->AddRectFilled(mn, fillMax, ui::col(ui::alpha(fill, 0.85f)), rounding);
     }
-    draw->AddRect(mn, mx, ImGui::GetColorU32(ImGuiCol_Border), rounding);
+    draw->AddRect(mn, mx, ui::col(t.borderStrong), rounding);
     const char* progressText = overlayText ? overlayText : "";
-    ImVec2 ts = ImGui::CalcTextSize(progressText);
-    ImVec2 tp(mn.x + (mx.x - mn.x - ts.x) * 0.5f, mn.y + (mx.y - mn.y - ts.y) * 0.5f);
-    draw->AddText(ImVec2(tp.x + 1, tp.y + 1), IM_COL32(0, 0, 0, m_resolvedLightTheme ? 60 : 180), progressText);
-    draw->AddText(tp, ImGui::GetColorU32(ImGuiCol_Text), progressText);
+    ImFont* mono = ui::monoMedium();
+    ImVec2 ts = ui::textSize(mono, mono->FontSize, progressText);
+    ImVec2 tp(std::round(mn.x + (mx.x - mn.x - ts.x) * 0.5f), std::round(mn.y + (mx.y - mn.y - mono->FontSize) * 0.5f));
+    const bool overFill = fraction > 0 && (mn.x + (mx.x - mn.x) * fraction) > tp.x + ts.x * 0.5f;
+    draw->AddText(mono, mono->FontSize, tp, ui::col(overFill && ui::brightness(fill) > 0.5f ? t.onAccent : t.text), progressText);
 }
 
 void App::updateTransferPresentation() {
@@ -4316,79 +4421,84 @@ void App::renderTransferAttention() {
     if (!ImGui::IsPopupOpen(popupName)) return;
 
     const float s = ui::scale();
-    const auto* viewport = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    const float preferredWidth = std::max(620.0f * s, ImGui::GetFontSize() * 27.0f + 48 * s);
-    ImGui::SetNextWindowSize(ImVec2(std::min(preferredWidth, viewport->WorkSize.x * 0.92f), 0));
-    ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(viewport->WorkSize.x * 0.92f, viewport->WorkSize.y * 0.90f));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24 * s, 22 * s));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 14 * s);
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(12 * s, 12 * s));
-    ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, ImVec4(0.01f, 0.02f, 0.04f, 0.62f));
-    if (ImGui::BeginPopupModal(popupName, nullptr,
-        ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize)) {
+    const ui::Tokens& t = ui::tok();
+    const float preferredWidth = std::max(560.0f, ImGui::GetFontSize() / s * 27.0f + 48);
+    if (ui::beginDialog(popupName, preferredWidth, true, 0, true)) {
         if (!batch) {
             ImGui::CloseCurrentPopup();
         } else {
-            const bool light = m_resolvedLightTheme;
-            const ImVec4 attention = light ? ImVec4(0.59f, 0.33f, 0.04f, 1) : ImVec4(1.0f, 0.75f, 0.30f, 1);
-            const ImVec2 top = ImGui::GetCursorScreenPos();
-            ImDrawList* draw = ImGui::GetWindowDrawList();
-            draw->AddRectFilled(top, ImVec2(top.x + 42 * s, top.y + 42 * s),
-                ImGui::GetColorU32(ImVec4(attention.x, attention.y, attention.z, 0.14f)), 10 * s);
-            ui::icon(ui::Icon::Copy, ImVec2(top.x + 10 * s, top.y + 10 * s), 22 * s, ImGui::GetColorU32(attention));
-            ImGui::Dummy(ImVec2(42 * s, 42 * s));
-            ImGui::SameLine();
-            ImGui::BeginGroup();
-            ImFont* headingFont = ui::connectionHeadingFont ? ui::connectionHeadingFont : ui::semiboldFont;
-            if (headingFont) ImGui::PushFont(headingFont);
-            ImGui::TextColored(attention, "Replace this file?");
-            if (headingFont) ImGui::PopFont();
-            ImGui::TextUnformatted("Your transfer needs a decision.");
-            ImGui::EndGroup();
-            ImGui::Separator();
+            ui::dialogHeader(ui::Icon::Warning, t.gold, "Replace this file?", "Your transfer needs a decision.");
 
             ImGui::PushTextWrapPos(0);
-            if (ui::semiboldFont) ImGui::PushFont(ui::semiboldFont);
+            ImGui::PushFont(ui::semibold());
             ImGui::TextUnformatted(request.fileName.c_str());
-            if (ui::semiboldFont) ImGui::PopFont();
+            ImGui::PopFont();
+            ImGui::PushStyleColor(ImGuiCol_Text, t.muted);
             ImGui::TextUnformatted("A file with this name already exists at the destination.");
+            ImGui::PopStyleColor();
             ImGui::PopTextWrapPos();
 
             const std::string source = batch->isLocalCopy || (!batch->isPull && !batch->isCrossDevice)
                 ? "This PC" : deviceDisplayName(batch->srcDeviceSlot);
             const std::string destination = batch->isLocalCopy || (batch->isPull && !batch->isCrossDevice)
                 ? "This PC" : deviceDisplayName(batch->dstDeviceSlot);
+            ImFont* mono = ui::mono();
             const float pathWidth = std::max(1.0f, ImGui::GetContentRegionAvail().x - 28 * s);
-            const float pathHeight = ImGui::CalcTextSize(request.sourcePath.c_str(), nullptr, false, pathWidth).y +
-                ImGui::CalcTextSize(request.destPath.c_str(), nullptr, false, pathWidth).y +
-                ImGui::GetTextLineHeight() * 2 + 64 * s;
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14 * s, 12 * s));
-            ImGui::BeginChild("##ConflictPaths", ImVec2(0, std::min(pathHeight, 190 * s)), ImGuiChildFlags_Borders);
+            const float pathHeight = mono->CalcTextSizeA(mono->FontSize, FLT_MAX, pathWidth, request.sourcePath.c_str()).y +
+                mono->CalcTextSizeA(mono->FontSize, FLT_MAX, pathWidth, request.destPath.c_str()).y +
+                ui::caption()->FontSize * 2 + 52 * s;
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12 * s, 10 * s));
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8 * s, 4 * s));
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, t.field);
+            ImGui::BeginChild("##ConflictPaths", ImVec2(0, std::min(pathHeight, 200 * s)), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+            ui::sectionLabel(("From  " + source).c_str());
+            ImGui::PushFont(mono);
             ImGui::PushTextWrapPos(0);
-            ImGui::TextDisabled("FROM  %s", source.c_str());
             ImGui::TextUnformatted(request.sourcePath.c_str());
-            ImGui::TextDisabled("ALREADY IN  %s", destination.c_str());
+            ImGui::PopTextWrapPos();
+            ImGui::PopFont();
+            ImGui::Dummy(ImVec2(0, 4 * s));
+            ui::sectionLabel(("Already in  " + destination).c_str());
+            ImGui::PushFont(mono);
+            ImGui::PushTextWrapPos(0);
             ImGui::TextUnformatted(request.destPath.c_str());
             ImGui::PopTextWrapPos();
+            ImGui::PopFont();
             ImGui::EndChild();
-            ImGui::PopStyleVar();
+            ImGui::PopStyleColor();
+            ImGui::PopStyleVar(2);
 
+            ImGui::PushStyleColor(ImGuiCol_Text, t.muted);
             ImGui::TextWrapped("Replace overwrites the destination file. Skip keeps the existing file.");
+            ImGui::PopStyleColor();
             ui::checkbox("Apply to remaining conflicts", &m_transferAttentionApplyAll);
-            ImGui::Spacing();
-            const float buttonWidth = (ImGui::GetContentRegionAvail().x - 12 * s) * 0.5f;
+            const float bh = ui::footerButtonHeight();
+            const float cancelW = std::round(ui::medium()->CalcTextSizeA(ui::medium()->FontSize, FLT_MAX, 0, "Cancel transfer").x + 15 * s + 7 * s + 20 * s);
+            const float skipW = std::round(110 * s), replaceW = std::round(124 * s);
             ConflictAction action = ConflictAction::None;
+            ui::dialogFooter(cancelW + skipW + replaceW + 16 * s);
+            const float rowX = ImGui::GetCursorPosX();
+            const float leftX = ImGui::GetStyle().WindowPadding.x;
+            ImGui::SetCursorPosX(leftX);
+            if (ui::button("Cancel transfer", ui::Icon::Close, ui::Appearance::Danger, ImVec2(cancelW, bh))) {
+                {
+                    std::lock_guard<std::mutex> lock(m_batchMutex);
+                    batch->requestStop();
+                }
+                batch->logEvent(LogLevel::Info, "Cancelled while waiting for a file conflict decision");
+                m_batchCV.notify_all();
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine(0, 0);
+            ImGui::SetCursorPosX(std::max(rowX + cancelW + 8 * s, ImGui::GetWindowWidth() - leftX - skipW - replaceW - 8 * s));
             if (m_transferAttentionFocus) ImGui::SetKeyboardFocusHere();
-            if (ui::button("Skip file", ui::Icon::Forward, ui::Appearance::Secondary, ImVec2(buttonWidth, ui::controlHeight(42))))
+            if (ui::button("Skip file", ui::Icon::Forward, ui::Appearance::Secondary, ImVec2(skipW, bh)))
                 action = m_transferAttentionApplyAll ? ConflictAction::SkipAll : ConflictAction::Skip;
             ImGui::SetItemDefaultFocus();
             m_transferAttentionFocus = false;
-            ImGui::SameLine();
-            ImGui::PushStyleColor(ImGuiCol_CheckMark, ImVec4(0.97f, 0.69f, 0.24f, 1));
-            if (ui::button("Replace file", ui::Icon::Copy, ui::Appearance::Primary, ImVec2(buttonWidth, ui::controlHeight(42))))
+            ImGui::SameLine(0, 8 * s);
+            if (ui::button("Replace file", ui::Icon::Copy, ui::Appearance::Primary, ImVec2(replaceW, bh)))
                 action = m_transferAttentionApplyAll ? ConflictAction::OverwriteAll : ConflictAction::Overwrite;
-            ImGui::PopStyleColor();
             if (ImGui::IsKeyPressed(ImGuiKey_Escape)) action = ConflictAction::Skip;
 
             bool submitted = false;
@@ -4404,20 +4514,9 @@ void App::renderTransferAttention() {
                 m_batchCV.notify_all();
                 ImGui::CloseCurrentPopup();
             }
-            if (ui::button("Cancel transfer", ui::Icon::Close, ui::Appearance::Quiet)) {
-                {
-                    std::lock_guard<std::mutex> lock(m_batchMutex);
-                    batch->requestStop();
-                }
-                batch->logEvent(LogLevel::Info, "Cancelled while waiting for a file conflict decision");
-                m_batchCV.notify_all();
-                ImGui::CloseCurrentPopup();
-            }
         }
-        ImGui::EndPopup();
+        ui::endDialog();
     }
-    ImGui::PopStyleColor();
-    ImGui::PopStyleVar(3);
 }
 
 void App::renderTransferOverlay() {
@@ -4460,22 +4559,30 @@ void App::renderTransferOverlay() {
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, m_overlayFade);
 
     ImVec2 center = ImGui::GetMainViewport()->GetCenter();
-    ImGui::SetNextWindowPos(center, ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     // Auto-size: fixed width, height expands to fit content
     ImVec2 vpSize = ImGui::GetMainViewport()->Size;
-    static float trackedWidth = 520.0f;
-    // Track the max width this window has needed (only grows, never shrinks during a batch)
-    // Use content width to ensure text/bars always fit
-    float minW = std::max(trackedWidth, (batch->useMultiNic || batch->useParallelChannels) ? 650.0f : 520.0f);
+    const float s = ui::scale();
+    const ui::Tokens& tk = ui::tok();
+    float minW = std::round(((batch->useMultiNic || batch->useParallelChannels) ? 640.0f : 540.0f) * s);
+    minW = std::min(minW, vpSize.x * 0.9f);
     ImGui::SetNextWindowSizeConstraints(ImVec2(minW, 0), ImVec2(vpSize.x * 0.9f, vpSize.y * 0.85f));
 
-    ImGuiWindowFlags wf = ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize;
+    ImGuiWindowFlags wf = ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoScrollbar;
     bool open = m_overlayVisible;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18 * s, 16 * s));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8 * s, 8 * s));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8 * s);
+    ImGui::PushStyleColor(ImGuiCol_Border, tk.borderStrong);
     ImGui::Begin("Transfer Progress", &open, wf);
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(3);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8 * s, 8 * s));
+    struct OverlayEnd { ~OverlayEnd() { ImGui::PopStyleVar(); } } overlayEnd;
     m_overlayVisible = open; // user closed via X
     if (batch->state == BatchState::Preparing) {
         ImGui::Text("Scanning source folders: %llu items found", (unsigned long long)batch->discoveredItems.load());
-        if (modernButton("Cancel", ImVec2(90, 0))) batch->requestStop();
+        if (modernButton("Cancel", ImVec2(0, 0))) batch->requestStop();
         ImGui::End();
         ImGui::PopStyleVar();
         return;
@@ -4549,30 +4656,51 @@ void App::renderTransferOverlay() {
     else if (transferDeviceSlot >= 0)
         direction += " [single channel]";
 
-    // Header
-    ImGui::TextColored(ImVec4(0.5f,0.7f,1,1), "%s", direction.c_str());
-    ImGui::SameLine();
-    if (queueSize > 1) ImGui::TextDisabled("(%d batches queued)", queueSize);
-    if (transferDeviceSlot > 0 && !batch->useParallelChannels && !batch->useMultiNic) {
-        ImGui::TextColored(ImVec4(0.95f, 0.65f, 0.25f, 1), "Secondary device, single channel");
+    // Header: direction caption with mono badges on the right.
+    {
+        const ImVec2 hp = ImGui::GetCursorScreenPos();
+        const float hw = std::max(ImGui::GetContentRegionAvail().x, minW - 36 * s);
+        const float hh = std::round(26 * s);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const ImVec4 stateInk = st == BatchState::Completed ? tk.green : (st == BatchState::Failed || st == BatchState::Stopped) ? tk.red :
+            (st == BatchState::Paused || st == BatchState::WaitingConflict) ? tk.gold : tk.accent;
+        dl->AddCircleFilled(ImVec2(hp.x + 4 * s, std::round(hp.y + hh * 0.5f)), 4 * s, ui::col(stateInk), 12);
+        float rx = hp.x + hw;
+        if (queueSize > 1) {
+            const std::string q = std::to_string(queueSize) + " QUEUED";
+            const ImVec2 bs = ui::badgeSize(q.c_str());
+            rx -= bs.x;
+            ui::drawBadge(ImVec2(std::round(rx), std::round(hp.y + (hh - bs.y) * 0.5f)), q.c_str(), tk.muted, ui::alpha(tk.muted, 0.12f));
+            rx -= 6 * s;
+        }
+        if (st == BatchState::Paused) {
+            const ImVec2 bs = ui::badgeSize("PAUSED");
+            rx -= bs.x;
+            ui::drawBadge(ImVec2(std::round(rx), std::round(hp.y + (hh - bs.y) * 0.5f)), "PAUSED", tk.gold, ui::alpha(tk.gold, 0.13f));
+            rx -= 6 * s;
+        }
+        if (transferDeviceSlot > 0 && !batch->useParallelChannels && !batch->useMultiNic) {
+            const ImVec2 bs = ui::badgeSize("SECONDARY DEVICE");
+            rx -= bs.x;
+            ui::drawBadge(ImVec2(std::round(rx), std::round(hp.y + (hh - bs.y) * 0.5f)), "SECONDARY DEVICE", tk.gold, ui::alpha(tk.gold, 0.13f));
+            rx -= 6 * s;
+        }
+        ui::drawTextClipped(ImVec2(hp.x + 16 * s, std::round(hp.y + (hh - ImGui::GetFontSize()) * 0.5f)), direction,
+            std::max(0.0f, rx - 10 * s - (hp.x + 16 * s)), ui::col(tk.text), ImGui::GetFontSize(), ui::semibold());
+        ImGui::Dummy(ImVec2(hw, hh));
+        const float ly = std::round(ImGui::GetCursorScreenPos().y);
+        ImGuiWindow* win = ImGui::GetCurrentWindow();
+        dl->AddLine(ImVec2(win->Pos.x, ly), ImVec2(win->Pos.x + win->Size.x, ly), ui::col(tk.border));
+        ImGui::Dummy(ImVec2(1, 4 * s));
     }
-
-    ImGui::Separator();
 
     // --- Current file / per-channel progress ---
     if (st == BatchState::Running || st == BatchState::Paused || st == BatchState::WaitingConflict) {
         if (batch->useParallelChannels || batch->useMultiNic) {
             // Multi-channel: show separate progress for each channel
-            ImVec4 chColors[] = {
-                {0.25f, 0.55f, 0.95f, 0.9f}, // blue
-                {0.30f, 0.75f, 0.40f, 0.9f}, // green
-                {0.85f, 0.55f, 0.25f, 0.9f}, // orange
-                {0.75f, 0.35f, 0.85f, 0.9f}, // purple
-                {0.85f, 0.75f, 0.25f, 0.9f}, // yellow
-                {0.35f, 0.80f, 0.80f, 0.9f}, // cyan
-                {0.85f, 0.35f, 0.45f, 0.9f}, // red
-                {0.55f, 0.75f, 0.55f, 0.9f}, // light green
-            };
+            ImVec4 chColors[] = { tk.accent, tk.green, tk.blue, tk.purple, tk.gold, tk.text2, tk.red, tk.muted };
+            ui::drawCaption(ImGui::GetCursorScreenPos(), "Channels", ui::col(tk.dim));
+            ImGui::Dummy(ImVec2(1, ui::caption()->FontSize));
 
             int nCh = batch->numChannels;
             for (int ch = 0; ch < nCh; ch++) {
@@ -4589,28 +4717,44 @@ void App::renderTransferOverlay() {
                 // Hide channels that are permanently dead
                 if (!isActive && tx == 0) continue;
 
-                // Channel name + speed on one line
-                ImGui::TextColored(chColors[ch % 8], "%s", cp.channelName.c_str());
-                ImGui::SameLine();
-                if (spd > 0.01)
-                    ImGui::Text("%s  %s", formatSize(tx).c_str(), formatSpeed(spd).c_str());
-                else if (tx > 0)
-                    ImGui::TextDisabled("%s  (idle)", formatSize(tx).c_str());
-                else
-                    ImGui::TextDisabled("(connecting...)");
-
-                // Current file for this channel
-                if (!curFile.empty() && curFile[0] != '(') {
-                    ImGui::SameLine();
-                    ImGui::TextDisabled("  %s", curFile.c_str());
+                // Channel row: dot, name, current file, mono amount and speed right-aligned.
+                {
+                    const ImVec2 rp = ImGui::GetCursorScreenPos();
+                    const float rw = std::max(ImGui::GetContentRegionAvail().x, minW - 36 * s);
+                    const float rh = std::round(24 * s);
+                    ImDrawList* dl = ImGui::GetWindowDrawList();
+                    if (ch % 2 == 1) dl->AddRectFilled(rp, ImVec2(rp.x + rw, rp.y + rh), ui::col(tk.zebra), 3 * s);
+                    dl->AddCircleFilled(ImVec2(rp.x + 8 * s, std::round(rp.y + rh * 0.5f)), 3.5f * s, ui::col(chColors[ch % 8]), 12);
+                    ImFont* mono = ui::mono();
+                    const std::string right = spd > 0.01 ? formatSize(tx) + "  " + formatSpeed(spd) : tx > 0 ? formatSize(tx) + "  idle" : std::string("connecting");
+                    const float rightW = ui::textSize(mono, mono->FontSize, right.c_str()).x;
+                    const float ty = std::round(rp.y + (rh - ImGui::GetFontSize()) * 0.5f);
+                    const float my = std::round(rp.y + (rh - mono->FontSize) * 0.5f);
+                    dl->AddText(mono, mono->FontSize, ImVec2(std::round(rp.x + rw - 6 * s - rightW), my), ui::col(spd > 0.01 ? tk.text2 : tk.dim), right.c_str());
+                    const float nameX = rp.x + 20 * s;
+                    const float nameW = std::min(std::round(150 * s), std::max(0.0f, rp.x + rw - 6 * s - rightW - 12 * s - nameX));
+                    ui::drawTextClipped(ImVec2(nameX, ty), cp.channelName, nameW, ui::col(tk.text));
+                    if (!curFile.empty() && curFile[0] != '(') {
+                        const float fx = nameX + nameW + 10 * s;
+                        ui::drawTextClipped(ImVec2(fx, my), curFile, std::max(0.0f, rp.x + rw - 6 * s - rightW - 12 * s - fx), ui::col(tk.muted), mono->FontSize, mono);
+                    }
+                    ImGui::Dummy(ImVec2(rw, rh));
                 }
             }
         } else {
             // Single-channel: show current file
             std::string curName = (curIdx < totalFiles) ? batch->files[curIdx].displayName : "";
-            ImGui::Text("File %d / %d:", curIdx + 1, totalFiles);
-            ImGui::SameLine();
-            ImGui::TextColored(ImVec4(0.8f,0.9f,1,1), "%s", curName.c_str());
+            {
+                const ImVec2 rp = ImGui::GetCursorScreenPos();
+                const float rw = std::max(ImGui::GetContentRegionAvail().x, minW - 36 * s);
+                char counter[48];
+                snprintf(counter, sizeof(counter), "FILE %d / %d", curIdx + 1, totalFiles);
+                const float cw = ui::drawCaption(rp, counter, ui::col(tk.dim));
+                ImFont* mono = ui::mono();
+                ui::drawTextClipped(ImVec2(rp.x + cw + 10 * s, std::round(rp.y + (ui::caption()->FontSize - mono->FontSize) * 0.5f)), curName,
+                    std::max(0.0f, rw - cw - 10 * s), ui::col(tk.text), mono->FontSize, mono);
+                ImGui::Dummy(ImVec2(rw, std::max(ui::caption()->FontSize, mono->FontSize)));
+            }
 
             char curOvl[256];
             snprintf(curOvl, sizeof(curOvl), "%s / %s  (%.1f%%)",
@@ -4623,9 +4767,15 @@ void App::renderTransferOverlay() {
     }
 
     // --- Total progress ---
-    ImGui::Text("Total:");
-    ImGui::SameLine();
-    ImGui::TextDisabled("%d files, %s", totalFiles, formatSize(totalBytes).c_str());
+    {
+        const ImVec2 rp = ImGui::GetCursorScreenPos();
+        const float cw = ui::drawCaption(rp, "Total", ui::col(tk.dim));
+        ImFont* mono = ui::mono();
+        const std::string summary = std::to_string(totalFiles) + (totalFiles == 1 ? " file, " : " files, ") + formatSize(totalBytes);
+        ImGui::GetWindowDrawList()->AddText(mono, mono->FontSize, ImVec2(rp.x + cw + 10 * s, std::round(rp.y + (ui::caption()->FontSize - mono->FontSize) * 0.5f)),
+            ui::col(tk.muted), summary.c_str());
+        ImGui::Dummy(ImVec2(cw + 10 * s + ui::textSize(mono, mono->FontSize, summary.c_str()).x, std::max(ui::caption()->FontSize, mono->FontSize)));
+    }
 
     char totalOvl[256];
     if (st == BatchState::Completed) {
@@ -4641,19 +4791,49 @@ void App::renderTransferOverlay() {
         // Per-channel summary for parallel transfers
         if ((batch->useParallelChannels || batch->useMultiNic) && batch->numChannels > 1) {
             ImGui::Spacing();
-            if (batch->isCrossDevice)
-                ImGui::TextDisabled("  Effective speed is shown in the green total bar. Rows below show per-channel relay throughput.");
+            if (batch->isCrossDevice) {
+                ImGui::PushStyleColor(ImGuiCol_Text, tk.muted);
+                ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(ImGui::GetContentRegionAvail().x, minW - 36 * s));
+                ImGui::TextWrapped("The total bar shows the effective speed. Rows below show each relay channel.");
+                ImGui::PopTextWrapPos();
+                ImGui::PopStyleColor();
+            }
+            ui::drawCaption(ImGui::GetCursorScreenPos(), "Channels", ui::col(tk.dim));
+            ImGui::Dummy(ImVec2(1, ui::caption()->FontSize));
+            const ImVec4 summaryColors[] = { tk.accent, tk.green, tk.blue, tk.purple, tk.gold, tk.text2, tk.red, tk.muted };
+            ImFont* mono = ui::mono();
+            const float rw = std::max(ImGui::GetContentRegionAvail().x, minW - 36 * s);
+            const float rh = std::round(24 * s);
+            const float blocksW = ui::textSize(mono, mono->FontSize, "000 blocks").x;
+            const float sizeW = ui::textSize(mono, mono->FontSize, "000.0 MB").x;
+            const float timeW = ui::textSize(mono, mono->FontSize, "00m 00s").x;
+            const float speedW = ui::textSize(mono, mono->FontSize, "000.0 MB/s avg").x;
             int nCh = batch->numChannels;
+            int shownRows = 0;
             for (int ch = 0; ch < nCh; ch++) {
                 auto& cp = batch->channels[ch];
                 if (cp.bytesTransferred.load() == 0 && cp.filesCompleted.load() == 0) continue;
                 double sec = cp.elapsedSec.load();
                 if (sec < 0.01) sec = 0.01;
                 double spd = (double)cp.bytesTransferred.load() / sec;
-                ImGui::TextDisabled("  %s: %d blocks, %s in %s (%s avg)",
-                    cp.channelName.c_str(), cp.filesCompleted.load(),
-                    formatSize(cp.bytesTransferred.load()).c_str(),
-                    formatETA(sec).c_str(), formatSpeed(spd).c_str());
+                const ImVec2 rp = ImGui::GetCursorScreenPos();
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                if (shownRows++ % 2 == 1) dl->AddRectFilled(rp, ImVec2(rp.x + rw, rp.y + rh), ui::col(tk.zebra), 3 * s);
+                dl->AddCircleFilled(ImVec2(rp.x + 8 * s, std::round(rp.y + rh * 0.5f)), 3.5f * s, ui::col(summaryColors[ch % 8]), 12);
+                const float ty = std::round(rp.y + (rh - ImGui::GetFontSize()) * 0.5f);
+                const float my = std::round(rp.y + (rh - mono->FontSize) * 0.5f);
+                float x = rp.x + rw - 6 * s;
+                auto rightCol = [&](const std::string& text, float colW, ImVec4 ink) {
+                    const float tw = ui::textSize(mono, mono->FontSize, text.c_str()).x;
+                    dl->AddText(mono, mono->FontSize, ImVec2(std::round(x - tw), my), ui::col(ink), text.c_str());
+                    x -= colW + 14 * s;
+                };
+                rightCol(formatSpeed(spd) + " avg", speedW, tk.text2);
+                rightCol(formatETA(sec), timeW, tk.muted);
+                rightCol(formatSize(cp.bytesTransferred.load()), sizeW, tk.muted);
+                rightCol(std::to_string(cp.filesCompleted.load()) + " blocks", blocksW, tk.dim);
+                ui::drawTextClipped(ImVec2(rp.x + 20 * s, ty), cp.channelName, std::max(0.0f, x + 14 * s - (rp.x + 20 * s) - 8 * s), ui::col(tk.text));
+                ImGui::Dummy(ImVec2(rw, rh));
             }
         }
     } else if (st == BatchState::Failed || st == BatchState::Stopped) {
@@ -4702,9 +4882,13 @@ void App::renderTransferOverlay() {
         drawProgressBar(barFrac, totalOvl, 22.0f, barCol, ImVec4(0.04f,0.04f,0.06f,1));
     }
 
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
+    {
+        ImGui::Dummy(ImVec2(1, 2 * s));
+        const float ly = std::round(ImGui::GetCursorScreenPos().y);
+        ImGuiWindow* win = ImGui::GetCurrentWindow();
+        ImGui::GetWindowDrawList()->AddLine(ImVec2(win->Pos.x, ly), ImVec2(win->Pos.x + win->Size.x, ly), ui::col(tk.border));
+        ImGui::Dummy(ImVec2(1, 4 * s));
+    }
 
     // --- Control buttons ---
     bool isRunning = (st == BatchState::Running);
@@ -4714,20 +4898,20 @@ void App::renderTransferOverlay() {
     bool waitingConflict = batch->waitingConflict.load();
 
     if (waitingConflict) {
-        ImGui::TextColored(ImVec4(1, 0.8f, 0.2f, 1), "Waiting for your file replacement decision.");
+        ImGui::TextColored(ui::semantic(ImVec4(1, 0.8f, 0.2f, 1)), "Waiting for your file replacement decision.");
     } else if (waitingRetry) {
         // Waiting for user decision after retries exhausted
-        ImGui::TextColored(ImVec4(1, 0.6f, 0.2f, 1), "Reconnection failed. Retry or cancel?");
+        ImGui::TextColored(ui::semantic(ImVec4(1, 0.6f, 0.2f, 1)), "Reconnection failed. Retry or cancel?");
         ImGui::Spacing();
 
-        if (modernButton("Retry", ImVec2(120, 0), ButtonTone::Primary)) {
+        if (modernButton("Retry", ImVec2(0, 0), ButtonTone::Primary)) {
             batch->userRetryRequested = true; batch->logEvent(LogLevel::Info,"Retry requested");
             m_batchCV.notify_all();
         }
 
         ImGui::SameLine();
 
-        if (modernButton("Cancel Transfer", ImVec2(140, 0), ButtonTone::Danger)) {
+        if (modernButton("Cancel Transfer", ImVec2(0, 0), ButtonTone::Danger)) {
             batch->requestStop(); batch->logEvent(LogLevel::Info,"Cancel requested");
             batch->userRetryRequested = false;
             // Stop is handled by progress callback checking stopRequested every chunk
@@ -4736,13 +4920,13 @@ void App::renderTransferOverlay() {
 
     } else if (batch->disconnected.load() && !isDone) {
         // Device disconnected during transfer - show status and manual retry
-        ImGui::TextColored(ImVec4(1, 0.4f, 0.3f, 1), "Device disconnected!");
+        ImGui::TextColored(ui::semantic(ImVec4(1, 0.4f, 0.3f, 1)), "Device disconnected!");
         ImGui::Spacing();
         if (!batch->errorMessage.empty())
-            ImGui::TextColored(ImVec4(1, 0.7f, 0.3f, 1), "%s", batch->errorMessage.c_str());
+            ImGui::TextColored(ui::semantic(ImVec4(1, 0.7f, 0.3f, 1)), "%s", batch->errorMessage.c_str());
         ImGui::Spacing();
 
-        if (modernButton("Force Retry Now", ImVec2(140, 0), ButtonTone::Primary)) {
+        if (modernButton("Force Retry Now", ImVec2(0, 0), ButtonTone::Primary)) {
             {
                 std::lock_guard<std::mutex> lk(m_batchMutex);
                 ++batch->retryGeneration;
@@ -4752,7 +4936,7 @@ void App::renderTransferOverlay() {
         }
         ImGui::SameLine();
 
-        if (modernButton("Cancel Transfer", ImVec2(140, 0), ButtonTone::Danger)) {
+        if (modernButton("Cancel Transfer", ImVec2(0, 0), ButtonTone::Danger)) {
             batch->requestStop(); batch->logEvent(LogLevel::Info,"Cancel requested");
             batch->userRetryRequested = false;
             // Stop is handled by progress callback checking stopRequested every chunk
@@ -4760,26 +4944,37 @@ void App::renderTransferOverlay() {
         }
 
     } else if (!isDone) {
+        {   // Right-aligned control row, like every dialog footer.
+            const float sp = ImGui::GetStyle().ItemSpacing.x;
+            float rowW = ui::buttonWidth(isPaused ? "Resume" : "Pause") + sp + ui::buttonWidth("Hide") + sp;
+            rowW += m_confirmStopTransfer ? ImGui::CalcTextSize("Stop transfer?").x + sp + ui::buttonWidth("Yes") + sp + ui::buttonWidth("No")
+                                          : ui::buttonWidth("Stop");
+            const float avail = std::max(ImGui::GetContentRegionAvail().x, minW - 36 * s);
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, avail - rowW));
+        }
+        const float ctlH = ui::controlHeight();
         if (isPaused) {
-            if (modernButton("Resume", ImVec2(90, 0), ButtonTone::Primary)) {
+            if (modernButton("Resume", ImVec2(ui::buttonWidth("Resume"), ctlH), ButtonTone::Primary)) {
                 batch->pauseRequested = false; batch->logEvent(LogLevel::Info,"Resume requested");
                 m_batchCV.notify_all();
             }
         } else {
-            if (modernButton("Pause", ImVec2(90, 0), ButtonTone::Secondary)) {
+            if (modernButton("Pause", ImVec2(ui::buttonWidth("Pause"), ctlH), ButtonTone::Secondary)) {
                 batch->pauseRequested = true; batch->logEvent(LogLevel::Info,"Pause requested");
             }
         }
 
         ImGui::SameLine();
         if (!m_confirmStopTransfer) {
-            if (modernButton("Stop", ImVec2(90, 0), ButtonTone::Danger)) {
+            if (modernButton("Stop", ImVec2(ui::buttonWidth("Stop"), ctlH), ButtonTone::Danger)) {
                 m_confirmStopTransfer = true;
             }
         } else {
-            ImGui::TextColored(ImVec4(1,0.6f,0.2f,1), "Stop transfer?");
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + std::round((ctlH - ImGui::GetFontSize()) * 0.5f));
+            ImGui::TextColored(tk.gold, "Stop transfer?");
             ImGui::SameLine();
-            if (modernButton("Yes", ImVec2(60, 0), ButtonTone::Danger)) {
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() - std::round((ctlH - ImGui::GetFontSize()) * 0.5f));
+            if (modernButton("Yes", ImVec2(ui::buttonWidth("Yes"), ctlH), ButtonTone::Danger)) {
                 batch->requestStop(); batch->logEvent(LogLevel::Info,"Cancel requested");
                 batch->pauseRequested = false; batch->logEvent(LogLevel::Info,"Resume requested");
                 // Stop is handled by progress callback checking stopRequested every chunk
@@ -4787,25 +4982,22 @@ void App::renderTransferOverlay() {
                 m_confirmStopTransfer = false;
             }
             ImGui::SameLine();
-            if (modernButton("No", ImVec2(60, 0))) {
+            if (modernButton("No", ImVec2(ui::buttonWidth("No"), ctlH))) {
                 m_confirmStopTransfer = false;
             }
         }
 
         ImGui::SameLine();
-        if (modernButton("Hide", ImVec2(90, 0))) {
+        if (modernButton("Hide", ImVec2(ui::buttonWidth("Hide"), ctlH))) {
             m_overlayVisible = false;
         }
     } else {
-        if (modernButton("Close", ImVec2(90, 0))) {
-            m_overlayVisible = false;
-            m_overlayWasOpen = false;
-            m_transferDetailsBatch.reset();
-        }
-
         if (st == BatchState::Failed && !batch->errorMessage.empty()) {
-            ImGui::SameLine();
-            ImGui::TextColored(ImVec4(1,0.4f,0.4f,1), "%s", batch->errorMessage.c_str());
+            ImGui::PushStyleColor(ImGuiCol_Text, tk.red);
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(ImGui::GetContentRegionAvail().x, minW - 36 * s));
+            ImGui::TextWrapped("%s", batch->errorMessage.c_str());
+            ImGui::PopTextWrapPos();
+            ImGui::PopStyleColor();
         }
 
         // CRC results summary
@@ -4822,21 +5014,29 @@ void App::renderTransferOverlay() {
                 totalLocalMs += r.localMs;
             }
 
-            if (fail == 0) {
-                ImGui::TextColored(ImVec4(0.3f,1,0.5f,1), "CRC verified: %d/%d files OK", pass, (int)batch->crcResults.size());
-            } else {
-                ImGui::TextColored(ImVec4(1,0.6f,0.2f,1), "CRC: %d passed, %d failed", pass, fail);
-            }
-            // Total CRC timing summary
-            if (totalCrcMs > 0) {
-                ImGui::TextDisabled("  CRC time: %.1fs total (device: %.1fs, local: %.1fs)",
-                                    totalCrcMs / 1000.0, totalRemoteMs / 1000.0, totalLocalMs / 1000.0);
+            {   // Verification line: badge plus mono timing.
+                const ImVec2 rp = ImGui::GetCursorScreenPos();
+                char crcText[64];
+                if (fail == 0) snprintf(crcText, sizeof(crcText), "CRC %d/%d OK", pass, (int)batch->crcResults.size());
+                else snprintf(crcText, sizeof(crcText), "CRC %d OK, %d FAILED", pass, fail);
+                const ImVec4 ink = fail == 0 ? tk.green : tk.red;
+                const ImVec2 bs = ui::badgeSize(crcText, true);
+                ui::drawBadge(rp, crcText, ink, ui::alpha(ink, 0.13f), true);
+                float rowW = bs.x;
+                if (totalCrcMs > 0) {
+                    char timing[96];
+                    snprintf(timing, sizeof(timing), "%.1fs total, device %.1fs, local %.1fs", totalCrcMs / 1000.0, totalRemoteMs / 1000.0, totalLocalMs / 1000.0);
+                    ImFont* mono = ui::mono();
+                    ImGui::GetWindowDrawList()->AddText(mono, mono->FontSize, ImVec2(rp.x + bs.x + 10 * s, std::round(rp.y + (bs.y - mono->FontSize) * 0.5f)), ui::col(tk.muted), timing);
+                    rowW += 10 * s + ui::textSize(mono, mono->FontSize, timing).x;
+                }
+                ImGui::Dummy(ImVec2(rowW, bs.y));
             }
 
             // Show details for failed CRCs (always), and passed (in a collapsible)
             if (fail > 0) {
                 // Retry button at the top so it's immediately visible
-                if (isDone && modernButton("Retry Failed Files")) {
+                if (isDone && modernButton("Retry failed files", ImVec2(0, 0), ButtonTone::Primary)) {
                     auto retryBatch = std::make_shared<TransferBatch>();
                     retryBatch->isPull = batch->isPull;
                     retryBatch->isLocalCopy = batch->isLocalCopy;
@@ -4871,64 +5071,75 @@ void App::renderTransferOverlay() {
                     }
                 }
                 ImGui::SameLine();
-                ImGui::TextDisabled("(re-copies failed files)");
+                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + std::round((ui::controlHeight() - ImGui::GetFontSize()) * 0.5f));
+                ImGui::TextColored(tk.muted, "Copies the failed files again");
+                ImGui::PushFont(ui::mono());
                 for (auto& r : batch->crcResults) {
                     if (r.passed) continue;
-                    ImGui::TextColored(ImVec4(1,0.4f,0.4f,1), "  FAIL: %s", r.fileName.c_str());
-                    ImGui::TextColored(ImVec4(0.7f,0.5f,0.5f,1), "        %s", r.detail.c_str());
+                    ImGui::TextColored(tk.red, "FAIL  %s", r.fileName.c_str());
+                    ImGui::TextColored(tk.muted, "      %s", r.detail.c_str());
                 }
+                ImGui::PopFont();
             }
             if (pass > 0 && ImGui::TreeNode("Passed files")) {
+                ImGui::PushFont(ui::mono());
                 for (auto& r : batch->crcResults) {
                     if (!r.passed) continue;
                     // Show timing per file
                     double throughputMBs = (r.fileSize > 0 && r.totalMs > 0)
                         ? (r.fileSize / (1024.0 * 1024.0)) / (r.totalMs / 1000.0) : 0;
-                    ImGui::TextColored(ImVec4(0.5f,0.8f,0.5f,1), "  OK: %s", r.fileName.c_str());
-                    ImGui::TextDisabled("      %s", r.detail.c_str());
+                    ImGui::TextColored(tk.green, "OK  %s", r.fileName.c_str());
+                    ImGui::TextColored(tk.dim, "    %s", r.detail.c_str());
                     if (r.totalMs > 0) {
-                        ImGui::TextDisabled("      Device: %.0fms  Local: %.0fms  Total: %.0fms  (%.1f MB/s)",
+                        ImGui::TextColored(tk.dim, "    device %.0f ms  local %.0f ms  total %.0f ms  %.1f MB/s",
                                             r.remoteMs, r.localMs, r.totalMs, throughputMBs);
                     }
                 }
+                ImGui::PopFont();
                 ImGui::TreePop();
             }
         }
     }
 
-    // Paused indicator
-    if (isPaused) {
-        ImGui::SameLine(0, 20);
-        ImGui::TextColored(ImVec4(1,0.8f,0.2f,1), "PAUSED");
-    }
-
     // Skipped files indicator (shown when completed)
     if (isDone && batch->skippedFiles > 0) {
         ImGui::Spacing();
-        ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.4f, 1), "%d file(s) skipped (already existed)",
-                           batch->skippedFiles);
+        ImGui::TextColored(tk.gold, "%d file(s) skipped because they already existed", (int)batch->skippedFiles);
     }
 
     // Error-skipped files summary
     if (isDone && batch->errorSkippedFiles.load() > 0) {
         ImGui::Spacing();
         int errSkipped = batch->errorSkippedFiles.load();
-        ImGui::TextColored(ImVec4(1, 0.5f, 0.3f, 1), "%d file(s) skipped due to errors", errSkipped);
+        ImGui::TextColored(tk.red, "%d file(s) skipped because of errors", errSkipped);
         {
             std::lock_guard<std::mutex> lk(batch->errorSkippedMutex);
             if (!batch->errorSkippedNames.empty() && ImGui::TreeNode("Skipped files")) {
+                ImGui::PushFont(ui::mono());
                 for (auto& name : batch->errorSkippedNames)
-                    ImGui::TextColored(ImVec4(1, 0.6f, 0.4f, 1), "  %s", name.c_str());
+                    ImGui::TextColored(tk.red, "%s", name.c_str());
+                ImGui::PopFont();
                 ImGui::TreePop();
             }
         }
     }
 
-    // Track max width so the window only grows, never shrinks mid-transfer
-    // Track max of window size and content width (whichever is larger)
-    float curW = std::max(ImGui::GetWindowSize().x, ImGui::GetContentRegionAvail().x + ImGui::GetStyle().WindowPadding.x * 2);
-    if (curW > trackedWidth) trackedWidth = curW;
-    if (isDone) trackedWidth = 520.0f;
+    // Finished transfers end with a footer like every dialog: hairline and a right-aligned Close.
+    if (isDone) {
+        ImGui::Dummy(ImVec2(1, 4 * s));
+        const float ly = std::round(ImGui::GetCursorScreenPos().y);
+        ImGuiWindow* win = ImGui::GetCurrentWindow();
+        ImGui::GetWindowDrawList()->AddLine(ImVec2(win->Pos.x, ly), ImVec2(win->Pos.x + win->Size.x, ly), ui::col(tk.border));
+        ImGui::Dummy(ImVec2(1, 6 * s));
+        const float closeW = ui::buttonWidth("Close##TransferClose", 96 * s);
+        const float avail = std::max(ImGui::GetContentRegionAvail().x, minW - 36 * s);
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, avail - closeW));
+        if (modernButton("Close##TransferClose", ImVec2(closeW, ui::footerButtonHeight()), ButtonTone::Primary)) {
+            m_overlayVisible = false;
+            m_overlayWasOpen = false;
+            m_transferDetailsBatch.reset();
+        }
+    }
 
     ImGui::End();
     ImGui::PopStyleVar(); // alpha fade
@@ -5050,53 +5261,93 @@ void App::startAppUninstall(FilePanel& panel, bool useRoot) {
 }
 
 void App::renderAppsPanel(FilePanel& panel, PanelSide side) {
+    const float s=ui::scale();
+    const ui::Tokens& t=ui::tok();
+    // The page is one card: device header, toolbar, filters and the app table.
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(0,0));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding,6*s);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg,t.surface);
+    ImGui::PushStyleColor(ImGuiCol_Border,t.border);
+    ImGui::BeginChild("##AppsCard",ImVec2(0,0),ImGuiChildFlags_Borders,ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleColor(2);ImGui::PopStyleVar(2);
+    struct CardEnd { ~CardEnd(){ ImGui::EndChild(); } } cardEnd;
     renderPaneHeader(panel,side);
     if (!deviceFor(panel).isServerRunning()) {
-        ImGui::TextWrapped("Connect an Android device to view installed apps.");
-        if(ui::button("Connect a device",ui::Icon::Phone,ui::Appearance::Secondary)) {
-            m_showConnectionsWorkspace=true;m_showAppsWorkspace=false;m_connectionsWorkspacePanel.isConnections=true;
-        }
+        const ImVec2 area=ImGui::GetContentRegionAvail();
+        const ImVec2 origin=ImGui::GetCursorScreenPos();
+        const char* title="No phone connected";
+        const char* detail="Connect an Android device to view installed apps.";
+        ImFont* titleFont=ui::title();
+        const float cy=origin.y+std::min(200*s,area.y*0.35f);
+        const float cx=origin.x+area.x*0.5f;
+        ui::PanelStyle theme(m_resolvedLightTheme);
+        theme.tile(ui::Icon::Phone,ImVec2(cx-20*s,cy-56*s),40*s/theme.s,t.accent);
+        const float tw=ui::textSize(titleFont,titleFont->FontSize,title).x;
+        ImGui::GetWindowDrawList()->AddText(titleFont,titleFont->FontSize,ImVec2(std::round(cx-tw*0.5f),cy),ui::col(t.text),title);
+        const float dw=ImGui::CalcTextSize(detail).x;
+        ImGui::GetWindowDrawList()->AddText(ImVec2(std::round(cx-dw*0.5f),cy+titleFont->FontSize+6*s),ui::col(t.muted),detail);
+        const float bw=std::round(150*s);
+        ImGui::SetCursorScreenPos(ImVec2(std::round(cx-bw*0.5f),cy+titleFont->FontSize+ImGui::GetFontSize()+20*s));
+        if(ui::button("Connect a device",ui::Icon::Phone,ui::Appearance::Secondary,ImVec2(bw,0))) switchWorkspace(Workspace::Devices);
         return;
     }
     std::string sideId = side == PanelSide::Left ? "L" : "R";
-    const float s=ui::scale();
-    if(ui::button("Install APK",ui::Icon::Plus,ui::Appearance::Primary)) {
-        wchar_t path[32768] = {};
-        OPENFILENAMEW dialog = {};
-        dialog.lStructSize=sizeof(dialog);dialog.hwndOwner=g_mainHwnd;
-        dialog.lpstrFilter=L"Android packages (*.apk)\0*.apk\0All files\0*.*\0";
-        dialog.lpstrFile=path;dialog.nMaxFile=(DWORD)std::size(path);
-        dialog.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
-        if(GetOpenFileNameW(&dialog))requestApkInstall(pathToUtf8(std::filesystem::path(path)));
-    }
-    ImGui::SameLine(0,8*s);
+    const float h=ui::controlHeight();
+    const float pad=std::round(10*s);
     bool hasSelection=!panel.selectedIndices.empty();
-    ImGui::BeginDisabled(!hasSelection||m_asyncBusy.load());
-    if(ui::button("Uninstall",ui::Icon::Trash,ui::Appearance::Secondary))startAppUninstall(panel,false);
-    ImGui::EndDisabled();
-    ImGui::SameLine(0,4*s);
-    if(ui::button("##AppActions",ui::Icon::More,ui::Appearance::Quiet,ImVec2(32*s,32*s),"App actions"))ImGui::OpenPopup("##AppActionsMenu");
-    if(ImGui::BeginPopup("##AppActionsMenu")) {
-        if(ImGui::MenuItem("Uninstall with root",nullptr,false,hasSelection&&!m_asyncBusy))startAppUninstall(panel,true);
-        ui::tooltip("Uses root for the package manager command.");
-        ImGui::EndPopup();
+    {
+        // Toolbar row.
+        const ImVec2 row=ImGui::GetCursorScreenPos();
+        const float rowW=ImGui::GetContentRegionAvail().x;
+        const float rowH=std::round(44*s);
+        const float y=std::round(row.y+(rowH-h)*0.5f);
+        ImGui::SetCursorScreenPos(ImVec2(row.x+pad,y));
+        if(ui::button("Install APK",ui::Icon::Plus,ui::Appearance::Primary,ImVec2(0,h),"Install an APK file on this phone")) {
+            wchar_t path[32768] = {};
+            OPENFILENAMEW dialog = {};
+            dialog.lStructSize=sizeof(dialog);dialog.hwndOwner=g_mainHwnd;
+            dialog.lpstrFilter=L"Android packages (*.apk)\0*.apk\0All files\0*.*\0";
+            dialog.lpstrFile=path;dialog.nMaxFile=(DWORD)std::size(path);
+            dialog.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
+            if(GetOpenFileNameW(&dialog))requestApkInstall(pathToUtf8(std::filesystem::path(path)));
+        }
+        ImGui::SameLine(0,2*s);
+        ImGui::BeginDisabled(!hasSelection||m_asyncBusy.load());
+        if(ui::button("Uninstall",ui::Icon::Trash,ui::Appearance::Danger,ImVec2(0,h),"Uninstall the selected apps"))startAppUninstall(panel,false);
+        ImGui::EndDisabled();
+        ImGui::SameLine(0,2*s);
+        if(ui::button("##AppActions",ui::Icon::More,ui::Appearance::Quiet,ImVec2(h,h),"App actions"))ImGui::OpenPopup("##AppActionsMenu");
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(6*s,6*s));
+        if(ImGui::BeginPopup("##AppActionsMenu")) {
+            if(ui::menuItem("Uninstall with root",nullptr,false,hasSelection&&!m_asyncBusy))startAppUninstall(panel,true);
+            ui::tooltip("Uses root for the package manager command.");
+            ImGui::EndPopup();
+        }
+        ImGui::PopStyleVar();
+        ImFont* font=ui::medium();
+        const float refreshW=std::round(font->CalcTextSizeA(font->FontSize,FLT_MAX,0,"Refresh").x+15*s+7*s+20*s);
+        ImGui::SetCursorScreenPos(ImVec2(row.x+rowW-pad-refreshW,y));
+        if(ui::button("Refresh##Apps",ui::Icon::Refresh,ui::Appearance::Secondary,ImVec2(refreshW,h),"Reload the app list"))panel.needsRefresh=true;
+        ImGui::GetWindowDrawList()->AddLine(ImVec2(row.x,row.y+rowH-1),ImVec2(row.x+rowW,row.y+rowH-1),ui::col(t.divider));
+        ImGui::SetCursorScreenPos(ImVec2(row.x,row.y+rowH));
     }
-    float refreshWidth=ImGui::CalcTextSize("Refresh").x+45*s;
-    ImGui::SameLine(ImGui::GetWindowWidth()-ImGui::GetStyle().WindowPadding.x-refreshWidth);
-    if(ui::button("Refresh##Apps",ui::Icon::Refresh,ui::Appearance::Secondary))panel.needsRefresh=true;
     auto uninstallSelectedAppsFromMenu=[this,&panel](bool useRoot){startAppUninstall(panel,useRoot);};
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,ImVec2(10*s,9*s));
-    ImGui::SetNextItemWidth(140*s);
-    const char* appTypeLabels[]={"All apps","User apps","System apps"};
-    ui::combo("##AppTypeFilter",&panel.appTypeFilter,appTypeLabels,3);
-    ImGui::SameLine(0,8*s);
-    ImGui::PopStyleVar();
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,ImVec2(34*s,9*s));
-    ImGui::SetNextItemWidth(-1);
-    const ImVec2 appSearchPos=ImGui::GetCursorScreenPos();
-    ImGui::InputTextWithHint("##AppsSearch","Search by app name or package",panel.searchFilter,sizeof(panel.searchFilter));
-    ui::icon(ui::Icon::Search,ImVec2(appSearchPos.x+11*s,appSearchPos.y+(ImGui::GetItemRectSize().y-15*s)*0.5f),15*s,ImGui::GetColorU32(ImGuiCol_TextDisabled));
-    ImGui::PopStyleVar();
+    {
+        // Filter row: type combo and search.
+        const ImVec2 row=ImGui::GetCursorScreenPos();
+        const float rowW=ImGui::GetContentRegionAvail().x;
+        const float rowH=std::round(h+16*s);
+        const float y=std::round(row.y+(rowH-h)*0.5f);
+        const float comboW=std::round(130*s);
+        ImGui::SetCursorScreenPos(ImVec2(row.x+pad,std::round(y+(h-ImGui::GetFrameHeight())*0.5f)));
+        ImGui::SetNextItemWidth(comboW);
+        const char* appTypeLabels[]={"All apps","User apps","System apps"};
+        ui::combo("##AppTypeFilter",&panel.appTypeFilter,appTypeLabels,3);
+        ui::PanelStyle searchStyle(m_resolvedLightTheme);
+        searchStyle.search("##AppsSearch","Search by app name or package",panel.searchFilter,sizeof(panel.searchFilter),
+            ImVec2(row.x+pad+comboW+6*s,y),rowW-pad*2-comboW-6*s);
+        ImGui::SetCursorScreenPos(ImVec2(row.x,row.y+rowH));
+    }
     if (m_appUninstallActive && m_appUninstallPanel == &panel) {
         ImVec2 available = ImGui::GetContentRegionAvail();
         ImGui::BeginChild(("##AppUninstallProgress" + sideId).c_str(), available, 0,
@@ -5106,8 +5357,8 @@ void App::renderAppsPanel(FilePanel& panel, PanelSide side) {
         float cardHeight = 176.0f;
         ImGui::SetCursorPos(ImVec2(std::max(12.0f, (panelSize.x - cardWidth) * 0.5f),
                                    std::max(12.0f, (panelSize.y - cardHeight) * 0.38f)));
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.035f, 0.065f, 0.105f, 0.98f));
-        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.16f, 0.35f, 0.58f, 0.90f));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::tok().raised);
+        ImGui::PushStyleColor(ImGuiCol_Border, ui::tok().borderStrong);
         ImGui::BeginChild(("##AppUninstallCard" + sideId).c_str(), ImVec2(cardWidth, cardHeight),
                           ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 
@@ -5120,11 +5371,11 @@ void App::renderAppsPanel(FilePanel& panel, PanelSide side) {
             float intensity = 0.20f + 0.80f * std::max(0.0f, std::cos(angle - phase));
             ImVec2 dot(spinnerCenter.x + std::cos(angle) * 12.0f,
                        spinnerCenter.y + std::sin(angle) * 12.0f);
-            drawList->AddCircleFilled(dot, 2.4f, IM_COL32(74, 174, 255, (int)(255.0f * intensity)));
+            drawList->AddCircleFilled(dot, 2.4f, ui::col(ui::alpha(ui::tok().accent, intensity)));
         }
 
         ImGui::SetCursorPos(ImVec2(64.0f, 18.0f));
-        ImGui::TextColored(ImVec4(0.36f, 0.72f, 1.0f, 1.0f), "%s",
+        ImGui::TextColored(ui::semantic(ImVec4(0.36f, 0.72f, 1.0f, 1.0f)), "%s",
                            m_appUninstallUseRoot ? "Root uninstall in progress" : "Uninstall in progress");
         ImGui::SetCursorPos(ImVec2(64.0f, 45.0f));
         if (m_appUninstallCurrent > 0) {
@@ -5144,12 +5395,13 @@ void App::renderAppsPanel(FilePanel& panel, PanelSide side) {
             ? (float)(m_appUninstallSucceeded + m_appUninstallFailed) / (float)m_appUninstallTotal
             : 0.0f;
         ImGui::SetCursorPos(ImVec2(16.0f, 114.0f));
-        ImGui::ProgressBar(progress, ImVec2(cardWidth - 32.0f, 10.0f), "");
+        ui::progressTrack(ImGui::GetCursorScreenPos(), cardWidth - 32.0f, 6.0f * ui::scale(), progress, ui::tok().accent, ui::tok().accent);
+        ImGui::Dummy(ImVec2(cardWidth - 32.0f, 10.0f));
         ImGui::SetCursorPos(ImVec2(16.0f, 137.0f));
         ImGui::TextDisabled("%d removed", m_appUninstallSucceeded);
         if (m_appUninstallFailed > 0) {
             ImGui::SameLine(0, 14.0f);
-            ImGui::TextColored(ImVec4(1.0f, 0.38f, 0.38f, 1.0f), "%d failed", m_appUninstallFailed);
+            ImGui::TextColored(ui::semantic(ImVec4(1.0f, 0.38f, 0.38f, 1.0f)), "%d failed", m_appUninstallFailed);
         }
         ImGui::SameLine(0, 14.0f);
         ImGui::TextDisabled("Keep the device connected");
@@ -5186,30 +5438,34 @@ void App::renderAppsPanel(FilePanel& panel, PanelSide side) {
     {
         const std::string summary=panel.refreshInProgress?"Loading apps":std::to_string(visibleAppIndices.size())+" apps"+
             (panel.selectedIndices.empty()?std::string():", "+std::to_string(panel.selectedIndices.size())+" selected");
-        const float rowH=ui::controlHeight();
+        const float rowH=std::round(26*s);
         const ImVec2 p=ImGui::GetCursorScreenPos();
-        ImGui::GetWindowDrawList()->AddText(ImVec2(p.x,std::round(p.y+(rowH-ImGui::GetTextLineHeight())*0.5f)),ImGui::GetColorU32(ImGuiCol_TextDisabled),summary.c_str());
-        ImGui::Dummy(ImVec2(ImGui::CalcTextSize(summary.c_str()).x,rowH));
-        ImGui::SameLine(0,16*s);
-        if(ui::button("Select all",ui::Icon::None,ui::Appearance::Quiet,ImVec2(ImGui::CalcTextSize("Select all").x+24*s,rowH))) {
+        ImFont* mono=ui::mono();
+        const float summaryW=ui::textSize(mono,mono->FontSize,summary.c_str()).x;
+        ImGui::GetWindowDrawList()->AddText(mono,mono->FontSize,ImVec2(p.x+pad,std::round(p.y+(rowH-mono->FontSize)*0.5f)),ui::col(t.muted),summary.c_str());
+        ImGui::SetCursorScreenPos(ImVec2(std::round(p.x+pad+summaryW+12*s),p.y));
+        if(ui::button("Select all",ui::Icon::None,ui::Appearance::Quiet,ImVec2(0,rowH))) {
             for(int index:visibleAppIndices)panel.selectedIndices.insert(index);
         }
-        ImGui::SameLine(0,4*s);
+        ImGui::SameLine(0,2*s);
         ImGui::BeginDisabled(panel.selectedIndices.empty());
-        if(ui::button("Clear",ui::Icon::None,ui::Appearance::Quiet,ImVec2(ImGui::CalcTextSize("Clear").x+24*s,rowH)))panel.selectedIndices.clear();
+        if(ui::button("Clear",ui::Icon::None,ui::Appearance::Quiet,ImVec2(0,rowH)))panel.selectedIndices.clear();
         ImGui::EndDisabled();
+        ImGui::SetCursorScreenPos(ImVec2(p.x,p.y+rowH+std::round(6*s)));
     }
-    ImGui::Spacing();
 
-    ImGuiTableFlags tf = ImGuiTableFlags_Resizable | ImGuiTableFlags_RowBg |
+    ImGuiTableFlags tf = ImGuiTableFlags_Resizable | ImGuiTableFlags_RowBg | ImGuiTableFlags_PadOuterX |
         ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_Sortable;
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(pad, 4*s));
+    ImGui::PushStyleColor(ImGuiCol_TableRowBgAlt, t.light ? ImVec4(0,0,0,0.022f) : t.zebra);
+    struct TableStyleEnd { ~TableStyleEnd(){ ImGui::PopStyleColor(); ImGui::PopStyleVar(); } } tableStyleEnd;
     if (ImGui::BeginTable(("##AppsTbl" + sideId).c_str(), 4, tf)) {
-        ImGui::TableSetupColumn("App Name", ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_DefaultSort, 0.28f);
+        ImGui::TableSetupColumn("App name", ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_DefaultSort, 0.28f);
         ImGui::TableSetupColumn("Package", ImGuiTableColumnFlags_WidthStretch, 0.32f);
-        ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, 84.0f*s);
-        ImGui::TableSetupColumn("APK Path", ImGuiTableColumnFlags_WidthStretch, 0.40f);
+        ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, std::round(84.0f*s));
+        ImGui::TableSetupColumn("APK path", ImGuiTableColumnFlags_WidthStretch, 0.40f);
         ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableHeadersRow();
+        ui::tableHeaderRow();
 
         if (ImGuiTableSortSpecs* specs = ImGui::TableGetSortSpecs()) {
             if (specs->SpecsDirty && specs->SpecsCount > 0) {
@@ -5237,7 +5493,7 @@ void App::renderAppsPanel(FilePanel& panel, PanelSide side) {
         ImVec4 selectionTint = ImGui::GetStyleColorVec4(ImGuiCol_CheckMark);
         selectionTint.w = m_resolvedLightTheme ? 0.22f : 0.15f;
         ImGui::PushStyleColor(ImGuiCol_Header, selectionTint);
-        const float rowHeight = std::max(32*s, ImGui::GetTextLineHeight()+12*s);
+        const float rowHeight = std::round(std::max(32*s, ImGui::GetFontSize()+19*s));
         for (int i : visibleAppIndices) {
             const auto& app = panel.appEntries[i];
 
@@ -5253,14 +5509,13 @@ void App::renderAppsPanel(FilePanel& panel, PanelSide side) {
                 ImDrawList* draw = ImGui::GetWindowDrawList();
                 if (selected) {
                     const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
-                    draw->AddRectFilled(ImVec2(a.x, a.y + 2*s), ImVec2(a.x + 3*s, b.y - 2*s), ImGui::GetColorU32(ImGuiCol_CheckMark), 2*s);
+                    draw->AddRectFilled(ImVec2(std::round(a.x), a.y), ImVec2(std::round(a.x) + std::max(2.0f, std::round(2*s)), b.y), ImGui::GetColorU32(ImGuiCol_CheckMark));
                 }
-                const float tile = 24*s;
-                const ImVec2 tilePos(rowStart.x + 6*s, std::round(rowStart.y + (rowHeight - 4*s - tile) * 0.5f));
-                draw->AddRectFilled(tilePos, ImVec2(tilePos.x + tile, tilePos.y + tile), ImGui::GetColorU32(ImGuiCol_FrameBgHovered), 6*s);
-                ui::icon(ui::Icon::Apps, ImVec2(tilePos.x + 4*s, tilePos.y + 4*s), tile - 8*s, ImGui::GetColorU32(ImGuiCol_TextDisabled));
-                ui::drawTextClipped(ImVec2(tilePos.x + tile + 10*s, rowStart.y + (rowHeight - 4*s - ImGui::GetTextLineHeight()) * 0.5f),
-                    displayName, nameWidth - tile - 22*s, ImGui::GetColorU32(ImGuiCol_Text));
+                const float glyph = std::round(15*s);
+                const float rowMid = std::round(rowStart.y + (rowHeight - 4*s) * 0.5f);
+                ui::icon(ui::Icon::Apps, ImVec2(rowStart.x, std::round(rowMid - glyph * 0.5f)), glyph, ui::col(app.isSystem ? t.dim : t.accent));
+                ui::drawTextClipped(ImVec2(rowStart.x + glyph + 9*s, std::round(rowMid - ImGui::GetFontSize() * 0.5f)),
+                    displayName, nameWidth - glyph - 12*s, ImGui::GetColorU32(ImGuiCol_Text));
             }
             if (rowClicked) {
                 ImGuiIO& io = ImGui::GetIO();
@@ -5292,28 +5547,32 @@ void App::renderAppsPanel(FilePanel& panel, PanelSide side) {
                                     panel.selectedIndices.size() == 1 ? "" : "s");
                 ImGui::Separator();
                 ImGui::BeginDisabled(m_asyncBusy.load());
-                if (ImGui::MenuItem("Uninstall")) uninstallSelectedAppsFromMenu(false);
-                if (ImGui::MenuItem("Uninstall with Root")) uninstallSelectedAppsFromMenu(true);
+                if (ui::menuItem("Uninstall")) uninstallSelectedAppsFromMenu(false);
+                if (ui::menuItem("Uninstall with Root")) uninstallSelectedAppsFromMenu(true);
                 ImGui::EndDisabled();
                 ImGui::EndPopup();
             }
-            const float textOffset = (rowHeight - 4*s - ImGui::GetTextLineHeight()) * 0.5f;
+            ImFont* monoFont = ui::mono();
+            auto monoCell = [&](const std::string& value) {
+                const ImVec2 cell = ImGui::GetCursorScreenPos();
+                const float w = ImGui::GetContentRegionAvail().x;
+                ui::drawTextClipped(ImVec2(cell.x, std::round(cell.y + (rowHeight - 4*s - monoFont->FontSize) * 0.5f)), value, w, ui::col(t.muted), monoFont->FontSize, monoFont);
+                ImGui::Dummy(ImVec2(w, rowHeight - 4*s));
+                if (monoFont->CalcTextSizeA(monoFont->FontSize, FLT_MAX, 0, value.c_str()).x > w) ui::tooltip(value.c_str());
+            };
             ImGui::TableNextColumn();
-            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + textOffset);
-            ui::textClipped(app.packageName, ImGui::GetContentRegionAvail().x, ImGui::GetColorU32(ImGuiCol_TextDisabled));
+            monoCell(app.packageName);
             ImGui::TableNextColumn();
             {
                 const ImVec2 cell = ImGui::GetCursorScreenPos();
                 const char* typeLabel = app.isSystem ? "System" : "User";
-                const float pillWidth = std::min(ImGui::GetContentRegionAvail().x, ImGui::CalcTextSize(typeLabel).x + 16*s);
-                const float pillHeight = std::round(ImGui::GetTextLineHeight() + 8*s);
-                theme.pill(ImVec2(cell.x, std::round(cell.y + (rowHeight - 4*s - pillHeight) * 0.5f)),
-                    ImVec2(pillWidth, pillHeight), ui::Icon::None, typeLabel, app.isSystem ? theme.muted : theme.blue);
-                ImGui::Dummy(ImVec2(pillWidth, rowHeight - 4*s));
+                const ImVec2 size = ui::badgeSize(typeLabel);
+                ui::drawBadge(ImVec2(cell.x, std::round(cell.y + (rowHeight - 4*s - size.y) * 0.5f)), typeLabel,
+                    app.isSystem ? t.muted : t.accent, app.isSystem ? (t.light ? ui::alpha(t.text, 0.06f) : ui::hex(0x22201D)) : ui::alpha(t.accent, 0.13f));
+                ImGui::Dummy(ImVec2(size.x, rowHeight - 4*s));
             }
             ImGui::TableNextColumn();
-            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + textOffset);
-            ui::textClipped(app.apkPath, ImGui::GetContentRegionAvail().x, ImGui::GetColorU32(ImGuiCol_TextDisabled));
+            monoCell(app.apkPath);
         }
         ImGui::PopStyleColor();
         ImGui::EndTable();
@@ -5322,15 +5581,15 @@ void App::renderAppsPanel(FilePanel& panel, PanelSide side) {
             const ImVec2 tableMax = ImGui::GetItemRectMax();
             const char* title = panel.refreshInProgress ? "Loading installed apps..." : "No apps match your filter";
             const char* detail = panel.refreshInProgress ? "Reading the app list from your phone." : "Try another app name, package or type.";
-            ImFont* titleFont = ui::semiboldFont ? ui::semiboldFont : ImGui::GetFont();
-            const ImVec2 titleSize = titleFont->CalcTextSizeA(ImGui::GetFontSize() * 1.15f, FLT_MAX, 0, title);
+            ImFont* titleFont = ui::title();
+            const ImVec2 titleSize = ui::textSize(titleFont, titleFont->FontSize, title);
             const ImVec2 detailSize = ImGui::CalcTextSize(detail);
-            const float centerX = (tableMin.x + tableMax.x) * 0.5f;
-            const float y = tableMin.y + std::min(180*s, (tableMax.y - tableMin.y) * 0.35f);
+            const float centerX = std::round((tableMin.x + tableMax.x) * 0.5f);
+            const float y = std::round(tableMin.y + std::min(180*s, (tableMax.y - tableMin.y) * 0.35f));
             ImDrawList* draw = ImGui::GetWindowDrawList();
-            theme.tile(ui::Icon::Apps, ImVec2(centerX - 24*s, y - 64*s), 48*s / theme.s, ImGui::GetStyleColorVec4(ImGuiCol_CheckMark));
-            draw->AddText(titleFont, ImGui::GetFontSize() * 1.15f, ImVec2(centerX - titleSize.x * 0.5f, y), theme.color(theme.text), title);
-            draw->AddText(ImVec2(centerX - detailSize.x * 0.5f, y + titleSize.y + 8*s), theme.color(theme.muted), detail);
+            theme.tile(ui::Icon::Apps, ImVec2(centerX - 20*s, y - 56*s), 40*s / theme.s, ImGui::GetStyleColorVec4(ImGuiCol_CheckMark));
+            draw->AddText(titleFont, titleFont->FontSize, ImVec2(std::round(centerX - titleSize.x * 0.5f), y), theme.color(theme.text), title);
+            draw->AddText(ImVec2(std::round(centerX - detailSize.x * 0.5f), y + titleSize.y + 6*s), theme.color(theme.muted), detail);
         }
     }
 }
@@ -7154,7 +7413,7 @@ void App::renderBackupManagerWindow() {
     ui::PanelStyle theme(m_resolvedLightTheme);
     const float s = theme.s;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14 * s, 12 * s));
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 9 * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6 * ui::scale());
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8 * s, 8 * s));
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(9 * s, 6 * s));
     ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8 * s, 5 * s));
@@ -7162,9 +7421,9 @@ void App::renderBackupManagerWindow() {
     ImGui::PushStyleColor(ImGuiCol_Border, theme.border);
     ImGui::PushStyleColor(ImGuiCol_Text, theme.text);
     ImGui::PushStyleColor(ImGuiCol_TextDisabled, theme.muted);
-    ImGui::PushStyleColor(ImGuiCol_TableHeaderBg, theme.raised);
-    ImGui::PushStyleColor(ImGuiCol_TableRowBg, theme.background);
-    ImGui::PushStyleColor(ImGuiCol_TableRowBgAlt, theme.surface);
+    ImGui::PushStyleColor(ImGuiCol_TableHeaderBg, theme.surface);
+    ImGui::PushStyleColor(ImGuiCol_TableRowBg, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_TableRowBgAlt, ui::tok().light ? ImVec4(0, 0, 0, 0.022f) : ui::tok().zebra);
     {
         ImVec4 selection = ImGui::GetStyleColorVec4(ImGuiCol_CheckMark);
         selection.w = m_resolvedLightTheme ? 0.22f : 0.15f;
@@ -7237,7 +7496,15 @@ void App::renderBackupManagerWindow() {
     const bool deviceComboOpen = ui::beginCombo("##BackupDevice", slotLabel(m_backupManagerSlot).c_str());
     ImGui::PopStyleVar();
     if (deviceComboOpen) {
+        bool anyConnected = false;
+        for (int slot = 0; slot < deviceSessionCount(); ++slot) anyConnected = anyConnected || deviceSession(slot).connected;
+        if (!anyConnected) {
+            ImGui::BeginDisabled();
+            ImGui::Selectable("No phone connected", false);
+            ImGui::EndDisabled();
+        }
         for (int slot = 0; slot < deviceSessionCount(); ++slot) {
+            if (!deviceSession(slot).connected) continue; // empty slots are not choices
             ImGui::BeginDisabled(!deviceSession(slot).connected);
             bool selected = m_backupManagerSlot == slot;
             std::string label = slotLabel(slot) + "##backupSlot" + std::to_string(slot);
@@ -7432,39 +7699,27 @@ void App::renderBackupManagerWindow() {
     };
 
     auto link = [&](const char* title) {
-        ImGui::PushStyleColor(ImGuiCol_Text, theme.blue);
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme.raised);
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, theme.raised);
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4 * s, 4 * s));
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0);
-        bool clicked = ImGui::Button(title);
-        ImGui::PopStyleVar(2);
-        ImGui::PopStyleColor(4);
-        return clicked;
+        return ui::button(title, ui::Icon::None, ui::Appearance::Quiet, ImVec2(0, std::round(26 * ui::scale())));
     };
     auto paneHeading = [&](const std::string& title, const char* id, const char* hint, char* search, size_t capacity, int count = -1) {
+        const float sc = ui::scale();
         ImVec2 p = ImGui::GetCursorScreenPos();
         float w = ImGui::GetContentRegionAvail().x;
         bool stacked = w < 470 * s;
         float titleWidth = std::min(250 * s, w * .46f);
-        theme.label(ImVec2(p.x + 2 * s, p.y + 8.5f * s), title, stacked ? w : titleWidth, theme.text, 19, true);
+        const float h = ui::controlHeight();
+        const float centerY = std::round(p.y + h * 0.5f);
+        const float captionW = ui::drawCaption(ImVec2(p.x + 2 * sc, std::round(centerY - ui::caption()->FontSize * 0.5f)), title.c_str(), ui::col(ui::tok().text2), 0.08f);
         if (count >= 0) {
-            ImFont* titleFont = ui::semiboldFont ? ui::semiboldFont : ImGui::GetFont();
-            const float titleSpan = titleFont->CalcTextSizeA(19 * s, FLT_MAX, 0, title.c_str()).x;
             const std::string countText = std::to_string(count);
-            const ImVec2 countSize = ImGui::CalcTextSize(countText.c_str());
-            const ImVec2 badgeMin(p.x + 2 * s + titleSpan + 10 * s, p.y + 8.5f * s + (19 * s - 22 * s) * 0.5f + 1 * s);
-            const ImVec2 badgeMax(badgeMin.x + countSize.x + 18 * s, badgeMin.y + 22 * s);
-            if (badgeMax.x < p.x + (stacked ? w : titleWidth)) {
-                ImGui::GetWindowDrawList()->AddRectFilled(badgeMin, badgeMax, theme.color(theme.raised), 11 * s);
-                ImGui::GetWindowDrawList()->AddText(ImVec2(badgeMin.x + 9 * s, badgeMin.y + (22 * s - countSize.y) * 0.5f),
-                    theme.color(theme.muted), countText.c_str());
-            }
+            const ImVec2 size = ui::badgeSize(countText.c_str());
+            if (captionW + size.x + 12 * sc < (stacked ? w : titleWidth))
+                ui::drawBadge(ImVec2(p.x + 2 * sc + captionW + 8 * sc, std::round(centerY - size.y * 0.5f)), countText.c_str(), ui::tok().muted,
+                    ui::tok().light ? ui::alpha(ui::tok().text, 0.06f) : ui::hex(0x22201D));
         }
         bool changed = theme.search(id, hint, search, capacity,
-            ImVec2(stacked ? p.x : p.x + titleWidth, p.y + (stacked ? 36 * s : 0)), stacked ? w : w - titleWidth);
-        ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + (stacked ? 80 : 44) * s));
+            ImVec2(stacked ? p.x : p.x + titleWidth, p.y + (stacked ? h + 8 * sc : 0)), stacked ? w : w - titleWidth);
+        ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + (stacked ? h * 2 + 18 * sc : h + 10 * sc)));
         return changed;
     };
     auto cellText = [&](const std::string& value, ImVec4 ink) {
@@ -7473,6 +7728,17 @@ void App::renderBackupManagerWindow() {
         theme.label(ImVec2(p.x, p.y + 3 * s), value, w, ink, 13);
         ImGui::Dummy(ImVec2(std::max(1.0f, w), 22 * s));
         if (ImGui::IsItemHovered() && ImGui::CalcTextSize(value.c_str()).x > w) ImGui::SetTooltip("%s", value.c_str());
+    };
+    // Paths, packages, dates and sizes use the mono face, vertically centred like the other cells.
+    auto monoCell = [&](const std::string& value, ImVec4 ink, bool right = false) {
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        float w = ImGui::GetContentRegionAvail().x;
+        ImFont* mono = ui::mono();
+        const float tw = ui::textSize(mono, mono->FontSize, value.c_str()).x;
+        const float x = right ? std::max(p.x, p.x + w - tw) : p.x;
+        ui::drawTextClipped(ImVec2(std::round(x), std::round(p.y + (22 * s - mono->FontSize) * 0.5f)), value, w, ui::col(ink), mono->FontSize, mono);
+        ImGui::Dummy(ImVec2(std::max(1.0f, w), 22 * s));
+        if (ImGui::IsItemHovered() && tw > w) ImGui::SetTooltip("%s", value.c_str());
     };
     auto selectionCheckbox = [&](const char* id, bool& selected) {
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 0));
@@ -7499,7 +7765,7 @@ void App::renderBackupManagerWindow() {
         return pressed;
     };
     const ImGuiTableFlags tableFlags = ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable |
-        ImGuiTableFlags_BordersOuter | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_ScrollY |
+        ImGuiTableFlags_BordersOuterH | ImGuiTableFlags_ScrollY |
         ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoBordersInBody;
     float tableH = 0;
     if (m_backupTab == 0) {
@@ -7543,7 +7809,7 @@ void App::renderBackupManagerWindow() {
         ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, 74 * s);
         ImGui::TableSetupColumn("APK Path", ImGuiTableColumnFlags_WidthStretch, .30f);
         ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableHeadersRow();
+        ui::tableHeaderRow();
         ImGui::TableSetColumnIndex(0);
         bool allSelected = !pageIndices.empty() && std::all_of(pageIndices.begin(), pageIndices.end(), [&](int i) { return m_backupManagerApps[i].selected; });
         ImGui::BeginDisabled(pageIndices.empty());
@@ -7567,28 +7833,28 @@ void App::renderBackupManagerWindow() {
             }
             if (ImGui::BeginPopupContextItem("##BackupAppContext")) {
                 ImGui::BeginDisabled(!hasDevice || m_asyncBusy.load());
-                if (ImGui::MenuItem("Back Up Selected Apps")) startBackupManagerBackup();
+                if (ui::menuItem("Back Up Selected Apps")) startBackupManagerBackup();
                 ImGui::EndDisabled();
                 ImGui::EndPopup();
             }
             std::string name = row.app.appName.empty() ? row.app.packageName : row.app.appName;
             {
-                const ImVec4 tints[] = { theme.blue, theme.green, theme.gold, ui::rgb(196, 181, 253), ui::rgb(249, 168, 212) };
+                const ImVec4 tints[] = { theme.blue, theme.green, theme.gold, ui::tok().purple, theme.red };
                 size_t hash = 0;
                 for (char c : row.app.packageName) hash = hash * 31 + (unsigned char)c;
                 const ImVec4 tint = tints[hash % 5];
                 ImVec4 tileFill = tint; tileFill.w = 0.16f;
-                ImGui::GetWindowDrawList()->AddRectFilled(p, ImVec2(p.x + 22 * s, p.y + 22 * s), theme.color(tileFill), 6 * s);
+                ImGui::GetWindowDrawList()->AddRectFilled(p, ImVec2(p.x + 22 * s, p.y + 22 * s), theme.color(tileFill), 4 * ui::scale());
                 char initial[2] = { name.empty() ? '?' : (char)std::toupper((unsigned char)name[0]), 0 };
-                ImFont* initialFont = ui::semiboldFont ? ui::semiboldFont : ImGui::GetFont();
-                const ImVec2 initialSize = initialFont->CalcTextSizeA(12 * s, FLT_MAX, 0, initial);
-                ImGui::GetWindowDrawList()->AddText(initialFont, 12 * s,
-                    ImVec2(p.x + (22 * s - initialSize.x) * 0.5f, p.y + (22 * s - initialSize.y) * 0.5f), theme.color(tint), initial);
+                ImFont* initialFont = ui::monoMedium();
+                const ImVec2 initialSize = initialFont->CalcTextSizeA(initialFont->FontSize, FLT_MAX, 0, initial);
+                ImGui::GetWindowDrawList()->AddText(initialFont, initialFont->FontSize,
+                    ImVec2(std::round(p.x + (22 * s - initialSize.x) * 0.5f), std::round(p.y + (22 * s - initialFont->FontSize) * 0.5f)), theme.color(tint), initial);
             }
             theme.label(ImVec2(p.x + 31 * s, p.y + 3 * s), name, nameW - 31 * s, theme.text, 13);
             if (ImGui::IsItemHovered() && ImGui::CalcTextSize(name.c_str()).x > nameW - 31 * s) ImGui::SetTooltip("%s", name.c_str());
             ImGui::TableSetColumnIndex(2);
-            cellText(row.app.packageName, theme.muted);
+            monoCell(row.app.packageName, theme.muted);
             ImGui::TableSetColumnIndex(3);
             p = ImGui::GetCursorScreenPos();
             ImVec4 ink = row.app.isSystem ? theme.gold : theme.blue;
@@ -7598,7 +7864,7 @@ void App::renderBackupManagerWindow() {
                 ui::Icon::None, typeLabel, ink);
             ImGui::Dummy(ImVec2(pillWidth, 22 * s));
             ImGui::TableSetColumnIndex(4);
-            cellText(row.app.apkPath, theme.muted);
+            monoCell(row.app.apkPath, theme.muted);
             ImGui::TableSetColumnIndex(0);
             if (selectionCheckbox("##SelectApp", row.selected)) m_backupManagerAppSelectionAnchor = i;
             ImGui::PopID();
@@ -7720,7 +7986,7 @@ void App::renderBackupManagerWindow() {
                 ImGui::TableSetupColumn("Contents", ImGuiTableColumnFlags_WidthStretch, 0.32f);
                 ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, 68 * s);
                 ImGui::TableSetupScrollFreeze(0, 1);
-                ImGui::TableHeadersRow();
+                ui::tableHeaderRow(1u << 5);
                 ImGui::TableSetColumnIndex(0);
                 bool allSelected = !visibleJobAppIndices.empty() && std::all_of(visibleJobAppIndices.begin(), visibleJobAppIndices.end(), [&](int i) { return m_backupManagerJobApps[i].selected; });
                 ImGui::BeginDisabled(visibleJobAppIndices.empty());
@@ -7758,7 +8024,7 @@ void App::renderBackupManagerWindow() {
                         ImGui::TextDisabled("%d app%s selected", selectedCount, selectedCount == 1 ? "" : "s");
                         ImGui::Separator();
                         ImGui::BeginDisabled(!hasDevice || m_asyncBusy.load());
-                        if (ImGui::MenuItem("Restore Selected Apps")) {
+                        if (ui::menuItem("Restore Selected Apps")) {
                             std::vector<std::string> paths;
                             for (const auto& candidate : m_backupManagerJobApps)
                                 if (candidate.selected) paths.push_back(candidate.record.backupPath);
@@ -7781,14 +8047,14 @@ void App::renderBackupManagerWindow() {
                         ImGui::EndDragDropSource();
                     }
                     ImGui::TableNextColumn();
-                    cellText(row.record.packageName, theme.muted);
+                    monoCell(row.record.packageName, theme.muted);
                     ImGui::TableNextColumn();
                     std::string createdText = formatBackupCreated(row.record.created);
-                    cellText(createdText, theme.muted);
+                    monoCell(createdText, theme.muted);
                     ImGui::TableNextColumn();
                     cellText(contents, theme.muted);
                     ImGui::TableNextColumn();
-                    cellText(formatSize(row.record.sizeBytes), theme.muted);
+                    monoCell(formatSize(row.record.sizeBytes), theme.muted, true);
                     ImGui::TableSetColumnIndex(0);
                     if (selectionCheckbox("##SelectJobApps", row.selected)) m_backupManagerJobAppSelectionAnchor = i;
                     ImGui::PopID();
@@ -7838,7 +8104,7 @@ void App::renderBackupManagerWindow() {
                 ImGui::TableSetupColumn("Contents", ImGuiTableColumnFlags_WidthStretch, 0.35f);
                 ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, 68 * s);
                 ImGui::TableSetupScrollFreeze(0, 1);
-                ImGui::TableHeadersRow();
+                ui::tableHeaderRow(1u << 4);
                 ImGui::TableSetColumnIndex(0);
                 bool allSelected = !visibleBackupIndices.empty() && std::all_of(visibleBackupIndices.begin(), visibleBackupIndices.end(), [&](int i) { return m_backupManagerBackups[i].selected; });
                 ImGui::BeginDisabled(visibleBackupIndices.empty());
@@ -7869,11 +8135,11 @@ void App::renderBackupManagerWindow() {
                         ImGui::TextDisabled("%d backup%s selected", selectedCount, selectedCount == 1 ? "" : "s");
                         ImGui::Separator();
                         ImGui::BeginDisabled(m_asyncBusy.load());
-                        if (ImGui::MenuItem("Open Job")) openBackupManagerJob(row);
+                        if (ui::menuItem("Open Job")) openBackupManagerJob(row);
                         ImGui::BeginDisabled(!hasDevice);
-                        if (ImGui::MenuItem("Restore Selected Backups")) startBackupManagerRestore();
+                        if (ui::menuItem("Restore Selected Backups")) startBackupManagerRestore();
                         ImGui::EndDisabled();
-                        if (ImGui::MenuItem("Delete Selected Jobs")) deleteSelectedBackupJobs();
+                        if (ui::menuItemDanger("Delete Selected Jobs")) deleteSelectedBackupJobs();
                         ImGui::EndDisabled();
                         ImGui::EndPopup();
                     }
@@ -7896,11 +8162,11 @@ void App::renderBackupManagerWindow() {
                     }
                     ImGui::TableNextColumn();
                     std::string createdText = formatBackupCreated(row.record.created);
-                    cellText(createdText, theme.muted);
+                    monoCell(createdText, theme.muted);
                     ImGui::TableNextColumn();
                     cellText(row.contentsSummary, theme.muted);
                     ImGui::TableNextColumn();
-                    cellText(formatSize(row.record.sizeBytes), theme.muted);
+                    monoCell(formatSize(row.record.sizeBytes), theme.muted, true);
                     ImGui::TableSetColumnIndex(0);
                     if (selectionCheckbox("##SelectSavedBackups", row.selected)) m_backupManagerBackupSelectionAnchor = i;
                     ImGui::PopID();
@@ -8173,6 +8439,37 @@ void App::requestMcrawMount(FilePanel& panel, const std::string& path) {
     });
 }
 
+void App::openMcrawFrames(FilePanel& panel, int index) {
+    if (!panel.validIndex(index)) return;
+    std::string path = panel.currentPath;
+    appendPathSeparator(path, panel.isAndroid ? '/' : '\\');
+    path += panel.entryName(index);
+    if (panel.isAndroid) navigateToDirectory(panel, path);
+    else requestMcrawMount(panel, path);
+}
+
+void App::playMcraw(FilePanel& panel, int index) {
+    if (!panel.validIndex(index)) return;
+    std::string path = panel.currentPath;
+    appendPathSeparator(path, panel.isAndroid ? '/' : '\\');
+    path += panel.entryName(index);
+    if (panel.isAndroid) {
+        // A mounted phone streams the clip directly. Otherwise it is downloaded first, like other phone files.
+        const auto& mount = DeviceMountManager::instance(panel.deviceSlot);
+        std::string root = deviceSession(panel.deviceSlot).storageRoot;
+        appendPathSeparator(root, '/');
+        if (!mount.isMounted() || !path.starts_with(root)) { openAndroidFile(panel, index); return; }
+        std::string local = mount.mountPoint();
+        appendPathSeparator(local, '\\');
+        path = local + path.substr(root.size());
+        std::replace(path.begin(), path.end(), '/', '\\');
+    }
+    if (!player::launch(toWide(path))) {
+        m_statusMessage = "Could not open the player.";
+        m_statusTime = std::chrono::steady_clock::now();
+    }
+}
+
 void App::openAndroidFile(FilePanel& panel, int index) {
     if (!panel.isAndroid || !panel.validIndex(index)) return;
     if (panel.entryIsDir(index)) return;
@@ -8266,9 +8563,10 @@ void App::openAndroidFile(FilePanel& panel, int index) {
         } else if (ok) {
             LOG_INFO("UI", "Opening: " + localPath);
             const std::wstring wideLocalPath = toWide(localPath);
-            HINSTANCE launchResult = ShellExecuteW(
+            const bool playable = endsWithCI(name, ".mcraw");
+            HINSTANCE launchResult = playable ? nullptr : ShellExecuteW(
                 nullptr, L"open", wideLocalPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            if (reinterpret_cast<INT_PTR>(launchResult) > 32) {
+            if (playable ? player::launch(wideLocalPath) : reinterpret_cast<INT_PTR>(launchResult) > 32) {
                 outcome = OpenFileOpened;
             } else {
                 LOG_ERROR("UI", "Failed to launch file: " + localPath +
@@ -8319,8 +8617,8 @@ void App::renderOpenFileCard() {
     const float s = ui::scale();
     ui::PanelStyle theme(m_resolvedLightTheme);
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    const ImVec2 size(std::min(440 * s, viewport->WorkSize.x - 32 * s), 112 * s);
-    const float statusHeight = std::max(36 * s, ImGui::GetFontSize() + 18 * s);
+    const ImVec2 size(std::round(std::min(440 * s, viewport->WorkSize.x - 32 * s)), std::round(104 * s));
+    const float statusHeight = std::round(26 * ui::scale());
     ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + viewport->WorkSize.x - size.x - 20 * s,
         viewport->WorkPos.y + viewport->WorkSize.y - statusHeight - size.y - 14 * s));
     ImGui::SetNextWindowSize(size);
@@ -8335,14 +8633,14 @@ void App::renderOpenFileCard() {
         const ImVec2 p = ImGui::GetWindowPos();
         const ImVec4 accent = outcome == OpenFileFailed ? theme.red : outcome == OpenFileCancelled ? theme.muted :
             outcome == OpenFileOpened ? theme.green : ImGui::GetStyleColorVec4(ImGuiCol_CheckMark);
-        ImVec4 shadow(0, 0, 0, m_resolvedLightTheme ? 0.12f : 0.40f);
-        draw->AddRectFilled(ImVec2(p.x + 4 * s, p.y + 8 * s), ImVec2(p.x + size.x + 2 * s, p.y + size.y + 10 * s), theme.color(shadow), 16 * s);
-        ImVec4 edge = accent; edge.w = 0.55f;
-        const ImVec4 body = ImGui::GetStyleColorVec4(ImGuiCol_PopupBg);
-        theme.box(p, size, ui::shade(body, m_resolvedLightTheme ? 0.0f : 0.05f), body, edge, 14);
+        ImVec4 shadow(0, 0, 0, m_resolvedLightTheme ? 0.10f : 0.35f);
+        draw->AddRectFilled(ImVec2(p.x + 2 * s, p.y + 4 * s), ImVec2(p.x + size.x + 2 * s, p.y + size.y + 6 * s), theme.color(shadow), 8 * s);
+        draw->AddRectFilled(p, ImVec2(p.x + size.x, p.y + size.y), theme.color(ui::tok().raised), 6 * ui::scale());
+        draw->AddRect(p, ImVec2(p.x + size.x, p.y + size.y), theme.color(ui::tok().borderStrong), 6 * ui::scale());
+        draw->AddRectFilled(p, ImVec2(p.x + std::round(2 * ui::scale()), p.y + size.y), theme.color(accent));
 
-        const float pad = 16 * s;
-        const float tile = 40 * s;
+        const float pad = 14 * s;
+        const float tile = 36 * s;
         const ui::Icon glyph = outcome == OpenFileOpened ? ui::Icon::Check : outcome == OpenFileFailed ? ui::Icon::Close :
             outcome == OpenFileCancelled ? ui::Icon::Close : ui::Icon::Down;
         theme.tile(glyph, ImVec2(p.x + pad, p.y + pad), tile / theme.s, accent);
@@ -8378,7 +8676,7 @@ void App::renderOpenFileCard() {
         const float trackWidth = size.x - pad * 2;
         if (active && total == 0) {
             draw->AddRectFilled(trackPos, ImVec2(trackPos.x + trackWidth, trackPos.y + 6 * s),
-                theme.color(m_resolvedLightTheme ? ui::rgb(222, 230, 241) : ui::rgb(24, 35, 51)), 3 * s);
+                theme.color(ui::tok().border), 2 * s);
             const float sweep = std::fmod((float)ImGui::GetTime() * 0.8f, 1.0f);
             const float segment = trackWidth * 0.28f;
             const float x0 = trackPos.x + (trackWidth + segment) * sweep - segment;
@@ -8393,8 +8691,9 @@ void App::renderOpenFileCard() {
         if (active && total > 0) {
             char percent[16];
             snprintf(percent, sizeof(percent), "%.0f%%", 100.0 * (double)done / (double)total);
-            const float percentWidth = ImGui::CalcTextSize(percent).x;
-            draw->AddText(ImVec2(p.x + size.x - pad - percentWidth, trackPos.y - ImGui::GetTextLineHeight() - 6 * s),
+            ImFont* mono = ui::monoMedium();
+            const float percentWidth = ui::textSize(mono, mono->FontSize, percent).x;
+            draw->AddText(mono, mono->FontSize, ImVec2(std::round(p.x + size.x - pad - percentWidth), std::round(trackPos.y - mono->FontSize - 6 * s)),
                 theme.color(theme.text), percent);
         }
 
@@ -8402,11 +8701,11 @@ void App::renderOpenFileCard() {
         if (showCancel) {
             ImGui::BeginDisabled(m_openFile.cancelRequested.load());
             if (ui::button(m_openFile.cancelRequested.load() ? "Stopping##OpenFileCancel" : "Cancel##OpenFileCancel",
-                    ui::Icon::None, ui::Appearance::Secondary, ImVec2(actionWidth, 30 * s)))
+                    ui::Icon::None, ui::Appearance::Secondary, ImVec2(actionWidth, 28 * s)))
                 m_openFile.cancelRequested = true;
             ImGui::EndDisabled();
         } else if (!active) {
-            if (ui::button("##OpenFileDismiss", ui::Icon::Close, ui::Appearance::Quiet, ImVec2(30 * s, 30 * s), "Dismiss"))
+            if (ui::button("##OpenFileDismiss", ui::Icon::Close, ui::Appearance::Quiet, ImVec2(28 * s, 28 * s), "Dismiss"))
                 m_openFileDismissed = true;
         }
     }
@@ -8487,13 +8786,19 @@ void App::tryAutoWifiConnect(const std::string& serial) {
 
             std::string ip = w.wifiIp;
             int port = w.port;
+            // ADB may already listen over WiFi even when the phone is not in the ADB list yet.
+            if (!alreadyInTcpip && probeTcpEndpointState(ip, port, 500) == TcpProbeResult::Open) {
+                LOG_INFO("WiFi", "Wireless ADB already listening on " + ip + ", connecting without an ADB restart");
+                alreadyInTcpip = true;
+            }
             // Keep a verified direct helper channel alive before asking Android
             // to restart ADB in TCP mode. This channel is the app's bridge across
             // the unavoidable ADB USB transport reset.
             if (!alreadyInTcpip) {
                 m_secondaryChannel.setAdbPath(m_device.getAdbPath());
                 m_secondaryChannel.disconnectTcp();
-                if (!m_secondaryChannel.connectTcp(ip, AFM_PORT) || !m_secondaryChannel.verifyConnection()) {
+                if (probeTcpEndpointState(ip, AFM_PORT, 1000) != TcpProbeResult::Open ||
+                    !m_secondaryChannel.connectTcp(ip, AFM_PORT) || !m_secondaryChannel.verifyConnection()) {
                     m_wifiAutoSetupDone = false;
                     m_statusMessage = "WiFi helper is not reachable yet, keeping USB only";
                     m_statusTime = std::chrono::steady_clock::now();
@@ -8581,7 +8886,7 @@ void App::renderWifiBanner() {
     ImGui::BeginChild("##WifiBanner", ImVec2(0, ImGui::GetFrameHeight() + ImGui::GetStyle().FramePadding.y * 2), ImGuiChildFlags_Border);
     float pad = (ImGui::GetContentRegionAvail().y - ImGui::GetFontSize()) * 0.5f;
     ImGui::SetCursorPosY(pad);
-    ImGui::TextColored(ImVec4(0.4f, 0.8f, 1, 1), "  WiFi detected on your phone.");
+    ImGui::TextColored(ui::semantic(ImVec4(0.4f, 0.8f, 1, 1)), "  WiFi detected on your phone.");
     ImGui::SameLine();
     ImGui::TextDisabled("Enable dual-channel for faster transfers?");
     ImGui::SameLine();
@@ -8844,7 +9149,7 @@ void App::renderAboutPopup() {
             "Fast Enough? - Android File Explorer", "Version 1.0.23", true);
 
         ImGui::PushStyleColor(ImGuiCol_ChildBg, theme.background);
-        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 10 * s);
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6 * s);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14 * s, 12 * s));
         ImGui::BeginChild("##AboutDetails", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
         auto row = [&](const char* label, const char* value) {
@@ -8952,7 +9257,7 @@ void App::renderNotificationPopup() {
         ui::PanelStyle theme(m_resolvedLightTheme);
         ImGui::PushStyleColor(ImGuiCol_ChildBg, theme.background);
         ImGui::PushStyleColor(ImGuiCol_Border, theme.border);
-        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 10 * s);
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6 * s);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14 * s, 12 * s));
         ImGui::BeginChild("##ResultDetails", ImVec2(0, -(buttonH + 16 * s)), ImGuiChildFlags_Borders);
         ImGui::PushTextWrapPos(0.0f);
@@ -9038,7 +9343,7 @@ void App::renderApkInstallDialog() {
     auto beginCard = [&](const char* id, ImVec4 edge) {
         ImGui::PushStyleColor(ImGuiCol_ChildBg, theme.background);
         ImGui::PushStyleColor(ImGuiCol_Border, edge);
-        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 10 * s);
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6 * s);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14 * s, 12 * s));
         ImGui::BeginChild(id, ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY,
             ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
@@ -9313,52 +9618,72 @@ void App::renderNicConfigWindow() {
     ImVec2 center = ImGui::GetMainViewport()->GetCenter();
     ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
 
-    if (!ImGui::Begin("Multi-NIC Configuration", &m_showNicConfig,
-                       ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) {
+    const float s = ui::scale();
+    const ui::Tokens& tk = ui::tok();
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20 * s, 18 * s));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8 * s);
+    ImGui::PushStyleColor(ImGuiCol_Border, tk.borderStrong);
+    const bool nicOpen = ImGui::Begin("Multi-NIC Configuration", &m_showNicConfig,
+                       ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar);
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(2);
+    if (!nicOpen) {
         ImGui::End();
         return;
     }
 
     bool changed = false;
 
-    ImGui::TextColored(ImVec4(0.45f,0.70f,1,1), "Multi-NIC Parallel Transfers");
-    ImGui::Separator();
-    ImGui::Spacing();
-
+    ui::dialogHeader(ui::Icon::Wifi, ui::accentColor(ui::Accent::Info), "Multi-NIC parallel transfers",
+        "Use several network adapters at once. Requires a direct TCP connection.", false);
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2 * s);
     if (ui::checkbox("Enable multi-NIC parallel transfers", &m_prefs.enableMultiNic))
         changed = true;
-    ImGui::TextDisabled("  Uses multiple network adapters simultaneously for");
-    ImGui::TextDisabled("  faster file transfers. Requires direct TCP connection.");
-    ImGui::TextDisabled("  Each NIC carries a portion of the data independently.");
+    ImGui::PushStyleColor(ImGuiCol_Text, tk.muted);
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(ImGui::GetContentRegionAvail().x, minW - 40 * s));
+    ImGui::TextWrapped("Each adapter carries a portion of the data independently, so transfers can use the combined bandwidth.");
+    ImGui::PopTextWrapPos();
+    ImGui::PopStyleColor();
 
-    ImGui::Spacing();
-    ImGui::Spacing();
-
-    // Scan button
-    ImGui::TextColored(ImVec4(0.45f,0.70f,1,1), "Network Adapters");
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    if (modernButton("Scan Network Adapters")) {
+    ImGui::Dummy(ImVec2(1, 6 * s));
+    {
+        const ImVec2 rp = ImGui::GetCursorScreenPos();
+        const float h = ui::controlHeight();
+        const float cw = ui::drawCaption(ImVec2(rp.x, std::round(rp.y + (h - ui::caption()->FontSize) * 0.5f)), "Network adapters", ui::col(tk.dim));
+        const std::string found = std::to_string(m_detectedNics.size()) + " FOUND";
+        const ImVec2 bs = ui::badgeSize(found.c_str());
+        ui::drawBadge(ImVec2(std::round(rp.x + cw + 8 * s), std::round(rp.y + (h - bs.y) * 0.5f)), found.c_str(), tk.muted, ui::alpha(tk.muted, 0.12f));
+        const float scanW = ui::buttonWidth("Scan adapters") + 15 * s;
+        const float rowW = std::max(ImGui::GetContentRegionAvail().x, minW - 40 * s);
+        ImGui::SetCursorScreenPos(ImVec2(std::round(rp.x + rowW - scanW), rp.y));
+        ImGui::Dummy(ImVec2(0, 0));
+        ImGui::SetCursorScreenPos(ImVec2(std::round(rp.x + rowW - scanW), rp.y));
+    }
+    if (ui::button("Scan adapters", ui::Icon::Refresh, ui::Appearance::Secondary)) {
         m_detectedNics = enumerateNics();
         m_nicTestResults.assign(m_detectedNics.size(), false);
         m_nicTestDone.assign(m_detectedNics.size(), false);
         m_nicTestReason.assign(m_detectedNics.size(), "");
     }
-    ImGui::SameLine();
-    ImGui::TextDisabled("(%d found)", (int)m_detectedNics.size());
-
-    ImGui::Spacing();
+    ImGui::Dummy(ImVec2(1, 2 * s));
 
     if (!m_detectedNics.empty()) {
+        ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8 * s, 6 * s));
+        ImGui::PushStyleColor(ImGuiCol_TableRowBg, ImVec4(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_TableRowBgAlt, tk.zebra);
+        ImGui::PushStyleColor(ImGuiCol_TableBorderLight, tk.divider);
+        ImGui::PushStyleColor(ImGuiCol_TableBorderStrong, tk.border);
+        ImFont* mono = ui::mono();
+        struct NicTableEnd { ~NicTableEnd() { ImGui::PopStyleColor(4); ImGui::PopStyleVar(); } } nicTableEnd;
         if (ImGui::BeginTable("NICs", 5,
-                ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
-            ImGui::TableSetupColumn("Use", ImGuiTableColumnFlags_WidthFixed, 35);
+                ImGuiTableFlags_BordersOuterH | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_PadOuterX | ImGuiTableFlags_SizingStretchProp,
+                ImVec2(std::max(ImGui::GetContentRegionAvail().x, minW - 40 * s), 0))) {
+            ImGui::TableSetupColumn("Use", ImGuiTableColumnFlags_WidthFixed, std::round(36 * s));
             ImGui::TableSetupColumn("Adapter", ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableSetupColumn("IP", ImGuiTableColumnFlags_WidthFixed, 120);
-            ImGui::TableSetupColumn("Speed", ImGuiTableColumnFlags_WidthFixed, 70);
-            ImGui::TableSetupColumn("Test", ImGuiTableColumnFlags_WidthFixed, 60);
-            ImGui::TableHeadersRow();
+            ImGui::TableSetupColumn("IP", ImGuiTableColumnFlags_WidthFixed, std::round(ui::textSize(mono, mono->FontSize, "255.255.255.255").x + 4 * s));
+            ImGui::TableSetupColumn("Speed", ImGuiTableColumnFlags_WidthFixed, std::round(ui::textSize(mono, mono->FontSize, "100 Gbps").x + 4 * s));
+            ImGui::TableSetupColumn("Test", ImGuiTableColumnFlags_WidthFixed, std::round(70 * s));
+            ui::tableHeaderRow((1u << 3) | (1u << 4));
 
             for (int i = 0; i < (int)m_detectedNics.size(); i++) {
                 auto& nic = m_detectedNics[i];
@@ -9376,6 +9701,10 @@ void App::renderNicConfigWindow() {
                         break;
                     }
                 }
+                {
+                    const ImVec2 cp = ImGui::GetCursorScreenPos();
+                    ImGui::SetCursorScreenPos(ImVec2(cp.x, std::round(cp.y + (ui::controlHeight() - ImGui::GetFrameHeight()) * 0.5f)));
+                }
                 if (ui::checkbox("##en", &isEnabled)) {
                     if (bindIdx >= 0) {
                         m_prefs.multiNicBindings[bindIdx].enabled = isEnabled;
@@ -9390,41 +9719,53 @@ void App::renderNicConfigWindow() {
                 }
 
                 // Adapter name
+                const float cellH = ui::controlHeight();
+                auto cellText = [&](const std::string& text, ImFont* font, ImVec4 ink, bool right) {
+                    const ImVec2 cp = ImGui::GetCursorScreenPos();
+                    const float cw = ImGui::GetContentRegionAvail().x;
+                    const float tw = ui::textSize(font, font->FontSize, text.c_str()).x;
+                    const float x = right ? std::max(cp.x, cp.x + cw - tw) : cp.x;
+                    ui::drawTextClipped(ImVec2(std::round(x), std::round(cp.y + (cellH - font->FontSize) * 0.5f)), text, cw, ui::col(ink), font->FontSize, font);
+                    ImGui::Dummy(ImVec2(cw, cellH));
+                };
                 ImGui::TableSetColumnIndex(1);
-                ImGui::TextUnformatted(nic.adapterName.c_str());
+                cellText(nic.adapterName, ImGui::GetFont(), tk.text, false);
                 if (ImGui::IsItemHovered() && !nic.description.empty())
                     ImGui::SetTooltip("%s", nic.description.c_str());
 
                 // IP
                 ImGui::TableSetColumnIndex(2);
-                ImGui::TextUnformatted(nic.ipAddress.c_str());
+                cellText(nic.ipAddress, mono, tk.text2, false);
 
                 // Speed
                 ImGui::TableSetColumnIndex(3);
-                if (nic.speed >= 1000000000ULL)
-                    ImGui::Text("%.0f Gbps", nic.speed / 1e9);
-                else if (nic.speed >= 1000000ULL)
-                    ImGui::Text("%.0f Mbps", nic.speed / 1e6);
-                else if (nic.speed > 0)
-                    ImGui::Text("%llu bps", nic.speed);
-                else
-                    ImGui::TextDisabled("?");
+                char speedText[32];
+                if (nic.speed >= 1000000000ULL) snprintf(speedText, sizeof(speedText), "%.0f Gbps", nic.speed / 1e9);
+                else if (nic.speed >= 1000000ULL) snprintf(speedText, sizeof(speedText), "%.0f Mbps", nic.speed / 1e6);
+                else if (nic.speed > 0) snprintf(speedText, sizeof(speedText), "%llu bps", (unsigned long long)nic.speed);
+                else snprintf(speedText, sizeof(speedText), "-");
+                cellText(speedText, mono, nic.speed > 0 ? tk.muted : tk.dim, true);
 
-                // Test button: changes color to show result
+                // Test button: tinted by the last result
                 ImGui::TableSetColumnIndex(4);
                 bool tested = i < (int)m_nicTestDone.size() && m_nicTestDone[i];
                 bool passed = tested && m_nicTestResults[i];
+                const char* btnLabel = tested ? (passed ? "OK##nictest" : "Failed##nictest") : "Test##nictest";
+                const float testW = ImGui::GetContentRegionAvail().x;
+                bool testPressed;
                 if (tested) {
-                    if (passed) {
-                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.15f, 0.45f, 0.20f, 1));
-                        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.20f, 0.55f, 0.28f, 1));
-                    } else {
-                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.55f, 0.15f, 0.15f, 1));
-                        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.65f, 0.20f, 0.20f, 1));
-                    }
+                    const ImVec2 cp = ImGui::GetCursorScreenPos();
+                    testPressed = ImGui::InvisibleButton(btnLabel, ImVec2(testW, cellH));
+                    const char* shown = passed ? "OK" : "FAILED";
+                    const ImVec4 ink = passed ? tk.green : tk.red;
+                    const ImVec2 bs = ui::badgeSize(shown);
+                    ui::drawBadge(ImVec2(std::round(cp.x + testW - bs.x), std::round(cp.y + (cellH - bs.y) * 0.5f)), shown, ink,
+                        ui::alpha(ink, ImGui::IsItemHovered() ? 0.22f : 0.13f));
+                    if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                } else {
+                    testPressed = ui::button(btnLabel, ui::Icon::None, ui::Appearance::Secondary, ImVec2(testW, cellH));
                 }
-                const char* btnLabel = tested ? (passed ? " OK " : "Fail") : "Test";
-                if (modernSmallButton(btnLabel)) {
+                if (testPressed) {
                     // Try connecting to the current device through this NIC
                     bool ok = false;
                     std::string reason;
@@ -9476,7 +9817,6 @@ void App::renderNicConfigWindow() {
                         m_nicTestReason[i] = reason;
                     }
                 }
-                if (tested) ImGui::PopStyleColor(2);
                 if (tested && !passed && ImGui::IsItemHovered()) {
                     std::string reason = (i < (int)m_nicTestReason.size()) ? m_nicTestReason[i] : "";
                     if (!reason.empty())
@@ -9492,19 +9832,19 @@ void App::renderNicConfigWindow() {
         int enabledCount = 0;
         for (auto& nb : m_prefs.multiNicBindings)
             if (nb.enabled) enabledCount++;
-        ImGui::Spacing();
-        if (enabledCount >= 2)
-            ImGui::TextColored(ImVec4(0.3f,0.9f,0.3f,1), "%d adapters selected for parallel transfers", enabledCount);
-        else if (enabledCount == 1)
-            ImGui::TextColored(ImVec4(0.9f,0.7f,0.2f,1), "Select at least 2 adapters for parallel transfers");
-        else
-            ImGui::TextDisabled("No adapters selected");
+        ImGui::Dummy(ImVec2(1, 2 * s));
+        {
+            const ImVec2 rp = ImGui::GetCursorScreenPos();
+            const ImVec4 ink = enabledCount >= 2 ? tk.green : enabledCount == 1 ? tk.gold : tk.dim;
+            const std::string text = enabledCount >= 2 ? std::to_string(enabledCount) + " adapters selected for parallel transfers"
+                : enabledCount == 1 ? std::string("Select at least 2 adapters for parallel transfers") : std::string("No adapters selected");
+            const float lh = ImGui::GetFontSize();
+            ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(rp.x + 4 * s, std::round(rp.y + lh * 0.5f)), 3.5f * s, ui::col(ink), 12);
+            ImGui::GetWindowDrawList()->AddText(ImVec2(rp.x + 14 * s, rp.y), ui::col(enabledCount ? ink : tk.muted), text.c_str());
+            ImGui::Dummy(ImVec2(14 * s + ImGui::CalcTextSize(text.c_str()).x, lh));
+        }
     }
-
-    ImGui::Spacing();
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
+    ImGui::Dummy(ImVec2(1, 6 * s));
 
     if (changed) {
         m_prefs.save();
@@ -9512,9 +9852,9 @@ void App::renderNicConfigWindow() {
         m_statusTime = std::chrono::steady_clock::now();
     }
 
-    float bw = 120.0f;
-    ImGui::SetCursorPosX((ImGui::GetWindowWidth() - bw) * 0.5f);
-    if (modernButton("Close", ImVec2(bw, 0))) {
+    const float bw = ui::buttonWidth("Close##NicClose", 96 * s);
+    ui::dialogFooter(bw);
+    if (modernButton("Close##NicClose", ImVec2(bw, ui::footerButtonHeight()), ButtonTone::Primary)) {
         m_showNicConfig = false;
     }
 
@@ -9530,17 +9870,14 @@ void App::applyScale(float newScale) {
 
     float effectiveScale = m_systemDpiScale * newScale;
     ui::layoutScale = effectiveScale;
-    float fontSize = 14.0f * effectiveScale * m_theme.fontScale;
+    const float fontSize = std::round(13.0f * effectiveScale * m_theme.fontScale);
 
     ImFontConfig fontCfg;
-    fontCfg.OversampleH = 3;
-    fontCfg.OversampleV = 3;
+    fontCfg.OversampleH = 2;
+    fontCfg.OversampleV = 1;
     fontCfg.PixelSnapH = true;
     fontCfg.RasterizerDensity = 1.0f;
-
-    char winDir[MAX_PATH];
-    GetWindowsDirectoryA(winDir, MAX_PATH);
-    std::string segoeUIPath = std::string(winDir) + "\\Fonts\\segoeui.ttf";
+    fontCfg.FontDataOwnedByAtlas = false; // data lives in the exe's resources
 
     // Include Latin, Latin Extended, Greek, Cyrillic, and common symbols
     // so non-ASCII folder/file names display correctly.
@@ -9554,20 +9891,48 @@ void App::applyScale(float newScale) {
         0,
     };
 
-    ImFont* mainFont = nullptr;
-    if (GetFileAttributesA(segoeUIPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        mainFont = io.Fonts->AddFontFromFileTTF(segoeUIPath.c_str(), fontSize, &fontCfg, glyphRanges);
-    }
-    if (!mainFont) {
-        fontCfg.SizePixels = fontSize;
-        mainFont = io.Fonts->AddFontDefault(&fontCfg);
-    }
+    // IBM Plex Sans and Plex Mono are embedded as RCDATA (see res/app.rc).
+    auto embedded = [&](int resourceId, float size) -> ImFont* {
+        HMODULE module = GetModuleHandleW(nullptr);
+        HRSRC resource = FindResourceW(module, MAKEINTRESOURCEW(resourceId), MAKEINTRESOURCEW(10)); // RT_RCDATA
+        if (!resource) return nullptr;
+        HGLOBAL handle = LoadResource(module, resource);
+        const DWORD bytes = SizeofResource(module, resource);
+        void* data = handle ? LockResource(handle) : nullptr;
+        if (!data || bytes == 0) return nullptr;
+        ImFontConfig cfg = fontCfg;
+        return io.Fonts->AddFontFromMemoryTTF(data, (int)bytes, std::round(size), &cfg, glyphRanges);
+    };
+    char winDir[MAX_PATH];
+    GetWindowsDirectoryA(winDir, MAX_PATH);
+    auto systemFont = [&](const char* file, float size) -> ImFont* {
+        std::string path = std::string(winDir) + "\\Fonts\\" + file;
+        if (GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES) return nullptr;
+        ImFontConfig cfg = fontCfg;
+        cfg.FontDataOwnedByAtlas = true;
+        return io.Fonts->AddFontFromFileTTF(path.c_str(), std::round(size), &cfg, glyphRanges);
+    };
+    auto load = [&](int resourceId, const char* fallback, float size) -> ImFont* {
+        ImFont* font = embedded(resourceId, size);
+        if (!font && fallback) font = systemFont(fallback, size);
+        return font;
+    };
 
-    std::string semiboldPath=std::string(winDir)+"\\Fonts\\seguisb.ttf";
-    ui::semiboldFont=io.Fonts->AddFontFromFileTTF(semiboldPath.c_str(),fontSize,&fontCfg,glyphRanges);
-    if(!ui::semiboldFont)ui::semiboldFont=mainFont;
-    ui::connectionHeadingFont=io.Fonts->AddFontFromFileTTF(semiboldPath.c_str(),fontSize*29.0f/14.0f,&fontCfg,glyphRanges);
-    if(!ui::connectionHeadingFont)ui::connectionHeadingFont=ui::semiboldFont;
+    ImFont* mainFont = load(IDR_FONT_SANS_REGULAR, "segoeui.ttf", fontSize);
+    if (!mainFont) {
+        ImFontConfig cfg = fontCfg;
+        cfg.FontDataOwnedByAtlas = true;
+        cfg.SizePixels = fontSize;
+        mainFont = io.Fonts->AddFontDefault(&cfg);
+    }
+    auto orMain = [&](ImFont* font) { return font ? font : mainFont; };
+    ui::semiboldFont = orMain(load(IDR_FONT_SANS_SEMIBOLD, "seguisb.ttf", fontSize));
+    ui::mediumFont = orMain(load(IDR_FONT_SANS_MEDIUM, "seguisb.ttf", fontSize));
+    ui::monoFont = orMain(load(IDR_FONT_MONO_REGULAR, "consola.ttf", fontSize * 12.0f / 13.0f));
+    ui::monoMediumFont = orMain(load(IDR_FONT_MONO_MEDIUM, "consola.ttf", fontSize * 11.0f / 13.0f));
+    ui::labelFont = orMain(load(IDR_FONT_SANS_SEMIBOLD, "seguisb.ttf", fontSize * 11.0f / 13.0f));
+    ui::titleFont = orMain(load(IDR_FONT_SANS_SEMIBOLD, "seguisb.ttf", fontSize * 15.0f / 13.0f));
+    ui::connectionHeadingFont = orMain(load(IDR_FONT_SANS_SEMIBOLD, "seguisb.ttf", fontSize * 22.0f / 13.0f));
 
     io.Fonts->Build();
 
@@ -9602,9 +9967,13 @@ void App::applyScale(float newScale) {
 void App::renderDebugWindow() {
     const float s=ui::scale();
     auto* viewport=ImGui::GetMainViewport();
-    ImGui::SetNextWindowSize(ImVec2(std::min(1000*s,viewport->WorkSize.x-32*s),std::min(560*s,viewport->WorkSize.y-32*s)),ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSizeConstraints(ImVec2(580*s,300*s),viewport->WorkSize);
-    if(!ImGui::Begin("Activity log (F12)",&m_showDebugWindow)){ImGui::End();return;}
+    ImGui::SetNextWindowPos(viewport->GetCenter(),ImGuiCond_Appearing,ImVec2(0.5f,0.5f));
+    ImGui::SetNextWindowSize(ImVec2(std::min(1000*s,viewport->WorkSize.x-32*s),std::min(560*s,viewport->WorkSize.y-32*s)),ImGuiCond_Appearing);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(std::min(580*s,viewport->WorkSize.x),std::min(300*s,viewport->WorkSize.y)),viewport->WorkSize);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(16*s,14*s));
+    const bool logOpen=ImGui::Begin("Activity log (F12)",&m_showDebugWindow);
+    ImGui::PopStyleVar();
+    if(!logOpen){ImGui::End();return;}
     auto& logger=DebugLog::instance();
     auto entries=logger.snapshot();
     auto lower=[](std::string value){for(char& c:value)c=(char)std::tolower((unsigned char)c);return value;};
@@ -9620,94 +9989,208 @@ void App::renderDebugWindow() {
         visible.push_back(i);
     }
     auto exportText=[&](){std::string text;for(int index:visible)text+=DebugLog::format(entries[index])+"\r\n";return text;};
-    if(ui::button("Copy visible",ui::Icon::Copy,ui::Appearance::Secondary))ImGui::SetClipboardText(exportText().c_str());
-    ImGui::SameLine(0,8*s);
-    if(ui::button("Export visible",ui::Icon::File,ui::Appearance::Secondary)) {
-        wchar_t path[32768]=L"FastEnough-activity.txt";
-        OPENFILENAMEW dialog{};
-        dialog.lStructSize=sizeof(dialog);dialog.hwndOwner=g_mainHwnd;
-        dialog.lpstrFilter=L"Text files (*.txt)\0*.txt\0All files\0*.*\0";
-        dialog.lpstrFile=path;dialog.nMaxFile=(DWORD)std::size(path);dialog.lpstrDefExt=L"txt";
-        dialog.Flags=OFN_OVERWRITEPROMPT|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
-        if(GetSaveFileNameW(&dialog)) {
-            std::ofstream output(std::filesystem::path(path),std::ios::binary);
-            output<<exportText();output.close();
-            if(!output)showNotification("Export failed","Could not write the log to the selected location.",true);
-            else LOG_INFO("Activity","Exported activity log: "+pathToUtf8(std::filesystem::path(path)));
+    const ui::Tokens& t=ui::tok();
+    const float h=ui::controlHeight();
+    // Row 1: filter controls on the left, actions on the right. Everything shares one height.
+    {
+        const ImVec2 origin=ImGui::GetCursorScreenPos();
+        const float width=ImGui::GetContentRegionAvail().x;
+        const char* actions[]={"Copy visible","Export visible","Log folder","Clear view"};
+        float actionsW=0;
+        for(const char* label:actions)actionsW+=std::round(ui::medium()->CalcTextSizeA(ui::medium()->FontSize,FLT_MAX,0,label).x+15*s+7*s+20*s)+6*s;
+        const bool compactActions=width-actionsW<420*s;
+        if(compactActions)actionsW=4*(h+6*s);
+        float x=origin.x+width-actionsW+6*s;
+        auto action=[&](const char* label,ui::Icon icon,ui::Appearance look,const char* hint){
+            ImGui::SetCursorScreenPos(ImVec2(std::round(x),origin.y));
+            const std::string id=compactActions?std::string("##")+label:std::string(label);
+            const bool pressed=ui::button(id.c_str(),icon,look,ImVec2(0,h),compactActions?label:hint);
+            x=ImGui::GetItemRectMax().x+6*s;
+            return pressed;
+        };
+        if(action("Copy visible",ui::Icon::Copy,ui::Appearance::Secondary,nullptr))ImGui::SetClipboardText(exportText().c_str());
+        if(action("Export visible",ui::Icon::File,ui::Appearance::Secondary,nullptr)) {
+            wchar_t path[32768]=L"FastEnough-activity.txt";
+            OPENFILENAMEW dialog{};
+            dialog.lStructSize=sizeof(dialog);dialog.hwndOwner=g_mainHwnd;
+            dialog.lpstrFilter=L"Text files (*.txt)\0*.txt\0All files\0*.*\0";
+            dialog.lpstrFile=path;dialog.nMaxFile=(DWORD)std::size(path);dialog.lpstrDefExt=L"txt";
+            dialog.Flags=OFN_OVERWRITEPROMPT|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
+            if(GetSaveFileNameW(&dialog)) {
+                std::ofstream output(std::filesystem::path(path),std::ios::binary);
+                output<<exportText();output.close();
+                if(!output)showNotification("Export failed","Could not write the log to the selected location.",true);
+                else LOG_INFO("Activity","Exported activity log: "+pathToUtf8(std::filesystem::path(path)));
+            }
         }
+        if(action("Log folder",ui::Icon::Folder,ui::Appearance::Secondary,nullptr)) {
+            auto folder=toFsPath(logger.filePath()).parent_path();
+            auto result=ShellExecuteW(g_mainHwnd,L"explore",folder.c_str(),nullptr,nullptr,SW_SHOWNORMAL);
+            if((INT_PTR)result<=32)LOG_ERROR("Activity","Cannot open log folder, ShellExecute error "+std::to_string((INT_PTR)result));
+        }
+        if(action("Clear view",ui::Icon::Trash,ui::Appearance::Quiet,"Clear the in-app history. Saved log files are kept."))logger.clear();
+        const float filtersRight=origin.x+width-actionsW-6*s;
+        ImGui::SetCursorScreenPos(origin);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,ImVec2(10*s,std::round((h-ImGui::GetFontSize())*0.5f)));
+        const char* levels[]={"All events","Info and above","Warnings and errors","Errors only"};
+        const float levelW=std::round(170*s);
+        ImGui::SetNextItemWidth(levelW);ui::combo("##LogLevel",&m_debugLevelFilter,levels,4);
+        ImGui::SameLine(0,6*s);
+        const float followW=std::round(ImGui::CalcTextSize("Follow").x+ImGui::GetFontSize()+14*s);
+        const float searchW=std::max(80*s,filtersRight-ImGui::GetCursorScreenPos().x-followW-10*s);
+        ImGui::SetNextItemWidth(searchW);
+        ImGui::InputTextWithHint("##LogSearch","Search operations, paths or errors",m_debugTagFilter,sizeof(m_debugTagFilter));
+        ImGui::PopStyleVar();
+        ImGui::SameLine(0,10*s);
+        ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x,std::round(origin.y+(h-ImGui::GetFrameHeight())*0.5f)));
+        ui::checkbox("Follow",&m_debugAutoScroll);
+        ImGui::SetCursorScreenPos(ImVec2(origin.x,origin.y+h+10*s));
     }
-    ImGui::SameLine(0,8*s);
-    if(ui::button("Log folder",ui::Icon::Folder,ui::Appearance::Secondary)) {
-        auto folder=toFsPath(logger.filePath()).parent_path();
-        auto result=ShellExecuteW(g_mainHwnd,L"explore",folder.c_str(),nullptr,nullptr,SW_SHOWNORMAL);
-        if((INT_PTR)result<=32)LOG_ERROR("Activity","Cannot open log folder, ShellExecute error "+std::to_string((INT_PTR)result));
+    // Row 2: mono counts and the log file path.
+    {
+        const ImVec2 origin=ImGui::GetCursorScreenPos();
+        const float width=ImGui::GetContentRegionAvail().x;
+        ImDrawList* dl=ImGui::GetWindowDrawList();
+        float x=origin.x;
+        auto badge=[&](const std::string& text,ImVec4 ink){
+            const ImVec2 bs=ui::badgeSize(text.c_str());
+            ui::drawBadge(ImVec2(std::round(x),origin.y),text.c_str(),ink,ui::alpha(ink,0.12f));
+            x+=bs.x+6*s;
+            return bs.y;
+        };
+        float bh=badge(std::to_string(visible.size())+" / "+std::to_string(entries.size())+" EVENTS",t.muted);
+        badge(std::to_string(warnings)+" WARN",warnings?t.gold:t.dim);
+        badge(std::to_string(errors)+" ERROR",errors?t.red:t.dim);
+        ImFont* mono=ui::mono();
+        const std::string path=logger.filePath();
+        const float pathX=x+8*s;
+        ui::drawTextClipped(ImVec2(pathX,std::round(origin.y+(bh-mono->FontSize)*0.5f)),path,std::max(0.0f,origin.x+width-pathX),ui::col(t.dim),mono->FontSize,mono);
+        (void)dl;
+        ImGui::Dummy(ImVec2(width,bh));
     }
-    ImGui::SameLine(0,8*s);
-    if(ui::button("Clear view",ui::Icon::Trash,ui::Appearance::Quiet))logger.clear();
-    ui::tooltip("Clear the in-app history. Saved log files are kept.");
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,ImVec2(10*s,9*s));
-    const char* levels[]={"All events","Info and above","Warnings and errors","Errors only"};
-    ImGui::SetNextItemWidth(175*s);ui::combo("##LogLevel",&m_debugLevelFilter,levels,4);
-    ImGui::SameLine(0,8*s);
-    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x-96*s);
-    ImGui::InputTextWithHint("##LogSearch","Search operations, paths or errors",m_debugTagFilter,sizeof(m_debugTagFilter));
-    ImGui::SameLine(0,8*s);ui::checkbox("Follow",&m_debugAutoScroll);
-    ImGui::PopStyleVar();
-    ImGui::TextDisabled("%d visible / %d recent events    %d warnings    %d errors",(int)visible.size(),(int)entries.size(),warnings,errors);
     std::string fileError=logger.fileError();
-    if(!fileError.empty())ImGui::TextWrapped("Local log unavailable: %s",fileError.c_str());
-    ui::textClipped(logger.filePath(),ImGui::GetContentRegionAvail().x,ImGui::GetColorU32(ImGuiCol_TextDisabled));
-    ImGui::Separator();
-    ImGui::BeginChild("##LogScroll",ImVec2(0,0),ImGuiChildFlags_None,ImGuiWindowFlags_HorizontalScrollbar);
+    if(!fileError.empty()){
+        ImGui::PushStyleColor(ImGuiCol_Text,t.red);
+        ImGui::TextWrapped("Local log unavailable: %s",fileError.c_str());
+        ImGui::PopStyleColor();
+    }
+    ImGui::Dummy(ImVec2(1,4*s));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg,t.field);
+    ImGui::PushStyleColor(ImGuiCol_Border,t.border);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding,4*s);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(0,0));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,ImVec2(0,0));
+    ImGui::BeginChild("##LogScroll",ImVec2(0,0),ImGuiChildFlags_Borders,ImGuiWindowFlags_HorizontalScrollbar);
+    ImFont* mono=ui::mono();
+    const float rowH=std::round(mono->FontSize+10*s);
+    const float timeW=ui::textSize(mono,mono->FontSize,"00:00:00.000").x;
+    const float levelW=ui::badgeSize("ERROR").x;
+    const float tagW=std::round(120*s);
     ImGuiListClipper clipper;
-    clipper.Begin((int)visible.size(),ImGui::GetTextLineHeight()+6*s+ImGui::GetStyle().ItemSpacing.y);
+    clipper.Begin((int)visible.size(),rowH);
     while(clipper.Step())for(int row=clipper.DisplayStart;row<clipper.DisplayEnd;++row) {
         const auto& entry=entries[visible[row]];
-        std::string line=DebugLog::format(entry);
+        auto clock=std::chrono::system_clock::to_time_t(entry.wallTime);
+        auto milliseconds=std::chrono::duration_cast<std::chrono::milliseconds>(entry.wallTime.time_since_epoch()).count()%1000;
+        std::tm tmv{};localtime_s(&tmv,&clock);
+        char timeText[32];snprintf(timeText,sizeof(timeText),"%02d:%02d:%02d.%03d",tmv.tm_hour,tmv.tm_min,tmv.tm_sec,(int)milliseconds);
+        const float msgW=ui::textSize(mono,mono->FontSize,entry.message.c_str()).x;
+        const float fullW=std::max(ImGui::GetContentRegionAvail().x,12*s+timeW+12*s+levelW+12*s+tagW+12*s+msgW+12*s);
         ImVec2 origin=ImGui::GetCursorScreenPos();
         ImGui::PushID(row);
-        if(ImGui::Selectable("##LogEntry",false,ImGuiSelectableFlags_None,
-            ImVec2(std::max(ImGui::GetContentRegionAvail().x,ImGui::CalcTextSize(line.c_str()).x),ImGui::GetTextLineHeight()+6*s)))
-            ImGui::SetClipboardText(line.c_str());
+        const bool clicked=ImGui::InvisibleButton("##LogEntry",ImVec2(fullW,rowH));
+        const bool hovered=ImGui::IsItemHovered();
+        if(clicked)ImGui::SetClipboardText(DebugLog::format(entry).c_str());
         ui::tooltip("Click to copy this event");
-        ImU32 color=ImGui::GetColorU32(entry.level==LogLevel::Debug?ImGuiCol_TextDisabled:ImGuiCol_Text);
-        if(entry.level==LogLevel::Error)color=ImGui::GetColorU32(m_resolvedLightTheme?ImVec4(.7f,.14f,.18f,1):ImVec4(1,.55f,.57f,1));
-        if(entry.level==LogLevel::Warn)color=ImGui::GetColorU32(m_resolvedLightTheme?ImVec4(.55f,.34f,.02f,1):ImVec4(.93f,.75f,.43f,1));
-        ImGui::GetWindowDrawList()->AddText(ImVec2(origin.x,origin.y+3*s),color,line.c_str());
+        ImDrawList* dl=ImGui::GetWindowDrawList();
+        if(hovered)dl->AddRectFilled(origin,ImVec2(origin.x+fullW,origin.y+rowH),ui::col(t.hover));
+        else if(row%2==1)dl->AddRectFilled(origin,ImVec2(origin.x+fullW,origin.y+rowH),ui::col(t.zebra));
+        const ImVec4 ink=entry.level==LogLevel::Error?t.red:entry.level==LogLevel::Warn?t.gold:entry.level==LogLevel::Info?t.blue:t.dim;
+        const float ty=std::round(origin.y+(rowH-mono->FontSize)*0.5f);
+        float x=origin.x+12*s;
+        dl->AddText(mono,mono->FontSize,ImVec2(x,ty),ui::col(t.dim),timeText);
+        x+=timeW+12*s;
+        const char* levelNames[]={"DEBUG","INFO","WARN","ERROR"};
+        const ImVec2 bs=ui::badgeSize(levelNames[(int)entry.level]);
+        ui::drawBadge(ImVec2(std::round(x),std::round(origin.y+(rowH-bs.y)*0.5f)),levelNames[(int)entry.level],ink,ui::alpha(ink,0.12f));
+        x+=levelW+12*s;
+        ui::drawTextClipped(ImVec2(x,ty),entry.tag,tagW,ui::col(t.muted),mono->FontSize,mono);
+        x+=tagW+12*s;
+        dl->AddText(mono,mono->FontSize,ImVec2(x,ty),ui::col(entry.level==LogLevel::Debug?t.muted:entry.level==LogLevel::Error?t.red:entry.level==LogLevel::Warn?t.gold:t.text),entry.message.c_str());
         ImGui::PopID();
     }
     if(logger.m_scrollToBottom.exchange(false)&&m_debugAutoScroll)ImGui::SetScrollHereY(1);
     ImGui::EndChild();
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(2);
     ImGui::End();
 }
 
 void App::renderStatusBar() {
-    float s=ui::scale();
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(18*s,5*s));
+    const float s=ui::scale();
+    const ui::Tokens& t=ui::tok();
+    const float barHeight=std::round(26*s);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(0,0));
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding,0);
-    ImGui::PushStyleColor(ImGuiCol_ChildBg,ImVec4(0,0,0,0));
-    ImGui::BeginChild("##StatusBar",ImVec2(0,std::max(36*s,ImGui::GetFontSize()+18*s)),ImGuiChildFlags_None,ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_AlwaysUseWindowPadding);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg,t.titleBar);
+    ImGui::BeginChild("##StatusBar",ImVec2(ImGui::GetContentRegionAvail().x,barHeight),ImGuiChildFlags_None,ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleColor();ImGui::PopStyleVar(2);
     ImDrawList* draw=ImGui::GetWindowDrawList();
     const ImVec2 barPos=ImGui::GetWindowPos();
-    const float barWidth=ImGui::GetWindowWidth(), barHeight=ImGui::GetWindowHeight();
-    draw->AddLine(barPos,ImVec2(barPos.x+barWidth,barPos.y),ImGui::GetColorU32(ImGuiCol_Border));
+    const float barWidth=ImGui::GetWindowWidth();
+    draw->AddLine(barPos,ImVec2(barPos.x+barWidth,barPos.y),ui::col(t.border));
+    ImFont* mono=ui::mono();
     auto elapsed=std::chrono::steady_clock::now()-m_statusTime;
-    const bool busy=m_asyncBusy.load();
+    const bool phoneBusy=m_asyncBusy.load(),busy=phoneBusy||m_localDeletes.load()>0;
     const bool recent=!m_statusMessage.empty()&&elapsed<std::chrono::seconds(15);
-    std::string message=busy?m_asyncStatus:recent?m_statusMessage:std::string("Ready");
+    std::string message=phoneBusy?m_asyncStatus:busy?m_localDeleteStatus:recent?m_statusMessage:std::string("Ready");
     std::string lower=message;
     std::transform(lower.begin(),lower.end(),lower.begin(),[](unsigned char c){return (char)std::tolower(c);});
     const bool problem=lower.find("fail")!=std::string::npos||lower.find("error")!=std::string::npos||lower.find("could not")!=std::string::npos;
-    ui::PanelStyle theme(m_resolvedLightTheme);
-    const ImVec4 dot=problem?theme.red:busy?theme.gold:theme.green;
-    const float centerY=barPos.y+barHeight*0.5f;
-    const float x0=ImGui::GetCursorScreenPos().x;
+    const ImVec4 dot=problem?t.red:busy?t.accent:t.green;
+    const float centerY=std::round(barPos.y+barHeight*0.5f);
+    const float x0=barPos.x+std::round(12*s);
     if(busy) {
         const float pulse=0.55f+0.45f*std::sin((float)ImGui::GetTime()*5.0f);
-        ImVec4 halo=dot;halo.w=0.30f*pulse;
-        draw->AddCircleFilled(ImVec2(x0+4*s,centerY),7*s,ImGui::GetColorU32(halo));
+        draw->AddCircleFilled(ImVec2(x0+3.5f*s,centerY),6*s,ui::col(ui::alpha(dot,0.28f*pulse)),16);
     }
-    draw->AddCircleFilled(ImVec2(x0+4*s,centerY),3.5f*s,ImGui::GetColorU32(dot));
+    draw->AddCircleFilled(ImVec2(x0+3.5f*s,centerY),3.5f*s,ui::col(dot),16);
+
+    // Right: phone count with its device menu.
+    float messageRight=barPos.x+barWidth-std::round(12*s);
+    {
+        int ready=0;
+        for (int i=0;i < deviceSessionCount();++i) if (deviceSession(i).connected&&deviceSession(i).client.isServerRunning()) ++ready;
+        const std::string label=ready==0?"No phone":std::to_string(ready)+(ready==1?" phone":" phones");
+        const float textW=ui::textSize(mono,mono->FontSize,label.c_str()).x;
+        const float w=std::round(textW+13*s+12*s);
+        const float h=std::round(20*s);
+        const ImVec2 a(std::round(messageRight-w),std::round(centerY-h*0.5f));
+        ImGui::SetCursorScreenPos(a);
+        if(ImGui::InvisibleButton("##StatusDevices",ImVec2(w,h))) ImGui::OpenPopup("##WorkspaceDevices");
+        const bool hovered=ImGui::IsItemHovered();
+        if(hovered){ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);draw->AddRectFilled(a,ImVec2(a.x+w,a.y+h),ui::col(t.hover),3*s);}
+        ui::tooltip("Connected phones");
+        draw->AddCircleFilled(ImVec2(a.x+std::round(9*s),centerY),3.5f*s,ui::col(ready>0?t.green:t.dim),16);
+        draw->AddText(mono,mono->FontSize,ImVec2(a.x+std::round(19*s),std::round(centerY-mono->FontSize*0.5f)),ui::col(hovered?t.text:t.text2),label.c_str());
+        messageRight=a.x-std::round(14*s);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6*s, 6*s));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8*s, 4*s));
+        if (ImGui::BeginPopup("##WorkspaceDevices")) {
+            ui::sectionLabel("Phones");
+            for (int slot=0;slot < deviceSessionCount();++slot) {
+                if (deviceSession(slot).serial.empty()) continue;
+                std::string name=deviceDisplayName(slot)+(deviceSession(slot).connected?"":" (disconnected)")+"##device"+std::to_string(slot);
+                if (ui::menuItem(name.c_str())) { m_detailsDeviceSlot=slot; m_workspaceDrawer=2; }
+            }
+            ImGui::Separator();
+            if (ui::menuItem("Connect a device...")) switchWorkspace(Workspace::Devices);
+            if (ui::menuItem("Pair over WiFi...")) openWifiPairing();
+            ImGui::EndPopup();
+        }
+        ImGui::PopStyleVar(2);
+    }
+
     // Collapsed transfer panel: show a summary that reopens it.
     std::string transferSummary;
     float transferProgress=-1;
@@ -9722,45 +10205,49 @@ void App::renderStatusBar() {
         }
         if(m_transferDockCollapsed&&!m_batchQueue.empty()) {
             transferSummary=active==0?"Transfers finished":
-                (std::to_string(active)+(active==1?" transfer, ":" transfers, ")+std::to_string((int)std::round(std::clamp(transferProgress,0.0f,1.0f)*100))+"%");
+                (std::to_string(active)+(active==1?" transfer ":" transfers ")+std::to_string((int)std::round(std::clamp(transferProgress,0.0f,1.0f)*100))+"%");
         }
     }
-    float messageRight=barPos.x+barWidth-18*s;
     if(!transferSummary.empty()) {
-        const float textW=ImGui::CalcTextSize(transferSummary.c_str()).x;
-        const float barW=80*s;
-        const float w=textW+barW+12*s+16*s;
-        const ImVec2 a(barPos.x+barWidth-18*s-w,barPos.y+3*s);
+        const float textW=ui::textSize(mono,mono->FontSize,transferSummary.c_str()).x;
+        const float barW=std::round(80*s);
+        const float w=std::round(textW+barW+10*s+16*s);
+        const float h=std::round(20*s);
+        const ImVec2 a(std::round(messageRight-w),std::round(centerY-h*0.5f));
         ImGui::SetCursorScreenPos(a);
-        if(ImGui::InvisibleButton("##ShowTransfers",ImVec2(w,barHeight-6*s))) m_transferDockCollapsed=false;
+        if(ImGui::InvisibleButton("##ShowTransfers",ImVec2(w,h))) m_transferDockCollapsed=false;
         const bool hovered=ImGui::IsItemHovered();
-        if(hovered) {
-            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-            draw->AddRectFilled(a,ImVec2(a.x+w,a.y+barHeight-6*s),ImGui::GetColorU32(ImGuiCol_ButtonHovered),4*s);
-        }
-        draw->AddText(ImVec2(a.x+8*s,centerY-ImGui::GetTextLineHeight()*0.5f),ImGui::GetColorU32(ImGuiCol_Text),transferSummary.c_str());
-        const float bx=a.x+8*s+textW+12*s;
-        draw->AddRectFilled(ImVec2(bx,centerY-2*s),ImVec2(bx+barW,centerY+2*s),ImGui::GetColorU32(ImGuiCol_FrameBgHovered),2*s);
-        if(transferProgress>0) draw->AddRectFilled(ImVec2(bx,centerY-2*s),ImVec2(bx+barW*std::clamp(transferProgress,0.0f,1.0f),centerY+2*s),
-            ImGui::GetColorU32(ImGuiCol_CheckMark),2*s);
-        messageRight=a.x-16*s;
+        if(hovered){ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);draw->AddRectFilled(a,ImVec2(a.x+w,a.y+h),ui::col(t.hover),3*s);}
+        ui::tooltip("Show transfers");
+        draw->AddText(mono,mono->FontSize,ImVec2(a.x+std::round(8*s),std::round(centerY-mono->FontSize*0.5f)),ui::col(t.text2),transferSummary.c_str());
+        const float bx=a.x+std::round(8*s)+textW+std::round(10*s);
+        const float barH=std::round(6*s);
+        draw->AddRectFilled(ImVec2(bx,std::round(centerY-barH*0.5f)),ImVec2(bx+barW,std::round(centerY+barH*0.5f)),ui::col(t.border),1*s);
+        if(transferProgress>0) draw->AddRectFilled(ImVec2(bx,std::round(centerY-barH*0.5f)),ImVec2(std::round(bx+barW*std::clamp(transferProgress,0.0f,1.0f)),std::round(centerY+barH*0.5f)),
+            ui::col(t.accent),1*s);
+        messageRight=a.x-std::round(14*s);
     }
-    ui::drawTextClipped(ImVec2(x0+16*s,centerY-ImGui::GetTextLineHeight()*0.5f),message,std::max(0.0f,messageRight-(x0+16*s)),
-        ImGui::GetColorU32(problem?theme.red:ImGui::GetStyleColorVec4(ImGuiCol_Text)));
-    ImGui::Dummy(ImVec2(1,1));
-    ImGui::EndChild();ImGui::PopStyleColor();ImGui::PopStyleVar(2);
+    ui::drawTextClipped(ImVec2(x0+std::round(14*s),std::round(centerY-mono->FontSize*0.5f)),message,std::max(0.0f,messageRight-(x0+14*s)),
+        ui::col(problem?t.red:t.muted),mono->FontSize,mono);
+    ImGui::EndChild();
 }
 
 void App::renderContextMenu(FilePanel& panel) {
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8*ui::scale(), 8*ui::scale()));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(12*ui::scale(), 8*ui::scale()));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(5*ui::scale(), 5*ui::scale()));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8*ui::scale(), 2*ui::scale()));
     ImGui::SetNextWindowSizeConstraints(ImVec2(240*ui::scale(), 0), ImVec2(420*ui::scale(), FLT_MAX));
-    if (ImGui::BeginPopup("##FileContextMenu")) {
+    if (ImGui::BeginPopup("##FileContextMenu", ImGuiWindowFlags_NoScrollbar)) {
         if (m_contextPanel == &panel && panel.validIndex(m_contextIndex)) {
             std::string name = panel.entryName(m_contextIndex);
-            ui::textClipped(name, std::min(ImGui::CalcTextSize(name.c_str()).x, 380 * ui::scale()), ImGui::GetColorU32(ImGuiCol_TextDisabled));
-            ImGui::Separator();
-            if (panel.entryIsDir(m_contextIndex) && ImGui::MenuItem("Open", "Enter")) {
+            {
+                ImFont* mono = ui::mono();
+                const float nameW = std::min(ui::textSize(mono, mono->FontSize, name.c_str()).x, 380 * ui::scale());
+                const ImVec2 np = ImGui::GetCursorScreenPos();
+                ui::drawTextClipped(ImVec2(np.x + 10 * ui::scale(), np.y + 4 * ui::scale()), name, nameW, ui::col(ui::tok().dim), mono->FontSize, mono);
+                ImGui::Dummy(ImVec2(nameW + 20 * ui::scale(), mono->FontSize + 6 * ui::scale()));
+            }
+            ui::menuSeparator();
+            if (panel.entryIsDir(m_contextIndex) && ui::menuItem("Open", "Enter")) {
                 {
                     std::string sep = panel.isAndroid ? "/" : "\\";
                     std::string np = panel.currentPath;
@@ -9768,15 +10255,20 @@ void App::renderContextMenu(FilePanel& panel) {
                     navigateToDirectory(panel, np);
                 }
             }
-            if (!panel.isAndroid && !panel.entryIsDir(m_contextIndex)) {
-                if (ImGui::MenuItem("Open", "Enter")) {
+            const bool mcraw = !panel.entryIsDir(m_contextIndex) && endsWithCI(name, ".mcraw");
+            if (mcraw) {
+                if (ui::menuItem("Play", "Enter")) playMcraw(panel, m_contextIndex);
+                if (ui::menuItem("Open frames to extract DNGs")) openMcrawFrames(panel, m_contextIndex);
+            }
+            if (!mcraw && !panel.isAndroid && !panel.entryIsDir(m_contextIndex)) {
+                if (ui::menuItem("Open", "Enter")) {
                     std::string fp = panel.currentPath;
                     appendPathSeparator(fp, '\\'); fp += name;
                     ShellExecuteA(nullptr, "open", fp.c_str(), nullptr, nullptr, SW_SHOW);
                 }
             }
-            ImGui::Separator();
-            if (ImGui::MenuItem("Copy", "Ctrl+C")) {
+            ui::menuSeparator();
+            if (ui::menuItem("Copy", "Ctrl+C")) {
                 m_clipboardPaths.clear();
                 std::string sep = panel.isAndroid ? "/" : "\\";
                 for (int idx : panel.selectedIndices) {
@@ -9790,7 +10282,7 @@ void App::renderContextMenu(FilePanel& panel) {
                 m_clipboardDeviceSlot = panel.deviceSlot;
                 m_clipboardCut = false;
             }
-            if (ImGui::MenuItem("Cut", "Ctrl+X")) {
+            if (ui::menuItem("Cut", "Ctrl+X")) {
                 m_clipboardPaths.clear();
                 std::string sep = panel.isAndroid ? "/" : "\\";
                 for (int idx : panel.selectedIndices) {
@@ -9806,31 +10298,31 @@ void App::renderContextMenu(FilePanel& panel) {
             }
             if (!m_clipboardPaths.empty()) {
                 const char* pasteLabel = m_clipboardCut ? "Move here" : "Paste";
-                if (ImGui::MenuItem(pasteLabel, "Ctrl+V")) {
+                if (ui::menuItem(pasteLabel, "Ctrl+V")) {
                     performClipboardPaste(panel);
                 }
             }
-            ImGui::Separator();
+            ui::menuSeparator();
             {
                 FilePanel& other = &panel == &m_leftPanel ? m_rightPanel : m_leftPanel;
                 const std::string copyLabel = "Copy to " + panelDisplayName(other);
-                if (ImGui::MenuItem(copyLabel.c_str(), panel.isAndroid ? "F7" : "F6")) {
+                if (ui::menuItem(copyLabel.c_str(), panel.isAndroid ? "F7" : "F6")) {
                     if (&panel == &m_leftPanel) startTransfer(false); else startTransfer(true);
                 }
             }
-            ImGui::Separator();
-            if (ImGui::MenuItem("Rename", "F2")) { strcpy_s(m_renameBuf, name.c_str()); m_showRenamePopup = true; }
-            if (ImGui::MenuItem("Delete", "Del")) {
+            ui::menuSeparator();
+            if (ui::menuItem("Rename", "F2")) { strcpy_s(m_renameBuf, name.c_str()); m_showRenamePopup = true; }
+            if (ui::menuItemDanger("Delete", "Del")) {
                 m_deletePermanent = ImGui::GetIO().KeyShift;
                 m_showDeleteConfirm = true;
             }
-            if (ImGui::MenuItem("Delete permanently", "Shift+Del")) {
+            if (ui::menuItemDanger("Delete permanently", "Shift+Del")) {
                 m_deletePermanent = true;
                 m_showDeleteConfirm = true;
             }
-            ImGui::Separator();
-            if (ImGui::MenuItem("Details")) { m_lastFocusedPanel = &panel; m_workspaceDrawer = 1; }
-            if (ImGui::MenuItem("New folder")) {
+            ui::menuSeparator();
+            if (ui::menuItem("Details")) { m_lastFocusedPanel = &panel; m_workspaceDrawer = 1; }
+            if (ui::menuItem("New folder")) {
                 memset(m_newFolderName, 0, sizeof(m_newFolderName));
                 m_contextPanel = &panel; m_showNewFolderPopup = true;
             }
@@ -9850,7 +10342,7 @@ void App::renderNewFolderPopup() {
         ui::sectionLabel("FOLDER NAME");
         ImGui::SetNextItemWidth(-FLT_MIN);
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10 * s, 8 * s));
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 7 * s);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 4 * s);
         if (m_newFolderNeedsFocus) { ImGui::SetKeyboardFocusHere(); m_newFolderNeedsFocus = false; }
         bool enter = ImGui::InputTextWithHint("##NFN", "New folder", m_newFolderName, sizeof(m_newFolderName), ImGuiInputTextFlags_EnterReturnsTrue);
         ImGui::PopStyleVar(2);
@@ -9901,7 +10393,7 @@ void App::renderRenamePopup() {
         ui::sectionLabel("NEW NAME");
         ImGui::SetNextItemWidth(-FLT_MIN);
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10 * s, 8 * s));
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 7 * s);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 4 * s);
         if (m_renameNeedsSelect) ImGui::SetKeyboardFocusHere();
         auto renameCb = [](ImGuiInputTextCallbackData* data) -> int {
             bool* needsSelect = (bool*)data->UserData;
@@ -9988,7 +10480,7 @@ void App::renderDeleteConfirmPopup() {
 
             // Show file names (up to 10, then summarize)
             ImGui::PushStyleColor(ImGuiCol_ChildBg, theme.background);
-            ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 10 * s);
+            ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6 * s);
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12 * s, 10 * s));
             ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8 * s, 6 * s));
             const float rowH = ImGui::GetTextLineHeightWithSpacing();
@@ -10079,13 +10571,8 @@ void App::renderDeleteConfirmPopup() {
                         paths.push_back(p);
                     }
                     for (const auto& path:paths) LOG_INFO("Files",std::string(m_deletePermanent?"Permanent delete requested: ":"Recycle requested: ")+path);
-                    std::string error;
-                    if (!deleteWindowsFiles(paths, m_deletePermanent, error)) {
-                        LOG_ERROR("Files","Delete failed or cancelled: "+error);
-                        m_statusMessage = "Delete failed: " + error;
-                        m_statusTime = std::chrono::steady_clock::now();
-                    } else LOG_INFO("Files","Delete completed, "+std::to_string(paths.size())+" items");
-                    m_contextPanel->needsRefresh = true;
+                    m_contextPanel->selectedIndices.clear();
+                    deleteOnPc(*m_contextPanel, std::move(paths), m_deletePermanent);
                 }
                 m_contextIndex = -1; m_contextPanel = nullptr;
                 ImGui::CloseCurrentPopup();
@@ -10107,6 +10594,32 @@ void App::renderDeleteConfirmPopup() {
         }
         ui::endDialog();
     }
+}
+
+void App::deleteOnPc(FilePanel& panel, std::vector<std::string> paths, bool permanent) {
+    if (paths.empty()) return;
+    const std::string count = std::to_string(paths.size()) + (paths.size() == 1 ? " item" : " items");
+    m_localDeleteStatus = permanent ? "Deleting " + count + "..." : "Moving " + count + " to the Recycle Bin...";
+    ++m_localDeletes;
+    m_localDeleteWork.post(0, [this, target = &panel, paths = std::move(paths), permanent, count] {
+        std::string error;
+        const bool deleted = deleteWindowsFiles(paths, permanent, error);
+        UiMessage message;
+        message.refreshFilePanel = target;
+        if (deleted) {
+            LOG_INFO("Files", "Delete completed, " + count);
+            message.hasStatus = true;
+            message.status = permanent ? "Deleted " + count : "Moved " + count + " to the Recycle Bin";
+        } else {
+            LOG_ERROR("Files", "Delete failed or cancelled: " + error);
+            message.hasNotification = true;
+            message.notificationTitle = "Delete Failed";
+            message.notificationMessage = error;
+            message.notificationIsError = true;
+        }
+        --m_localDeletes;
+        postUiMessage(std::move(message));
+    });
 }
 
 void App::performClipboardPaste(FilePanel& dstPanel) {
@@ -10503,6 +11016,8 @@ bool App::ensureUsbTcpipPorts(const std::vector<DeviceInfo>& adbDevices) {
     // A phone that leaves (reboot, unplug) is checked again when it comes back.
     for (auto it = m_tcpipPortChecked.begin(); it != m_tcpipPortChecked.end();)
         it = attached.count(*it) ? std::next(it) : m_tcpipPortChecked.erase(it);
+    for (auto it = m_lateWifiSetupTried.begin(); it != m_lateWifiSetupTried.end();)
+        it = attached.count(it->first) ? std::next(it) : m_lateWifiSetupTried.erase(it);
 
     bool batchActive = false;
     {
@@ -10521,18 +11036,23 @@ bool App::ensureUsbTcpipPorts(const std::vector<DeviceInfo>& adbDevices) {
 
     bool restarted = false;
     const auto now = std::chrono::steady_clock::now();
-    auto hasSavedWifi = [&](const std::string& serial) {
+    auto savedWifiFor = [&](const std::string& serial) -> const SavedWifiDevice* {
         for (const auto& saved : m_prefs.savedWifiDevices)
             if (saved.serial == serial && saved.autoConnect && !saved.wirelessDebugging && m_prefs.wifiAutoConnect)
-                return true;
-        return false;
+                return &saved;
+        return nullptr;
     };
+    auto hasSavedWifi = [&](const std::string& serial) { return savedWifiFor(serial) != nullptr; };
     for (const auto& serial : attached) {
         if (m_tcpipPortChecked.count(serial) || isWifiSerial(serial) || companion::isSerial(serial) ||
             serial.starts_with("emulator-")) continue;
         // Only a phone that just (re)appeared over USB gets here, and its old USB
         // session is gone with the previous connection, so restarting ADB is safe.
         m_tcpipPortChecked.insert(serial);
+        // Restarting ADB drops the USB connection for several seconds, so only do it
+        // for phones that are set to reconnect over WiFi.
+        const SavedWifiDevice* savedWifi = savedWifiFor(serial);
+        if (!savedWifi) continue;
 
         auto port = m_device.runAdbCommandResult("-s " + serial + " shell getprop service.adb.tcp.port", 5000);
         if (!port.succeeded()) continue;
@@ -10546,6 +11066,19 @@ bool App::ensureUsbTcpipPorts(const std::vector<DeviceInfo>& adbDevices) {
         // Never loop on a phone that refuses to keep the port.
         auto attempted = m_tcpipPortAttempted.find(serial);
         if (attempted != m_tcpipPortAttempted.end() && now - attempted->second < std::chrono::minutes(5)) continue;
+        // ADB may already be listening over WiFi even when the property says otherwise.
+        if (!savedWifi->wifiIp.empty() &&
+            probeTcpEndpointState(savedWifi->wifiIp, savedWifi->port, 500) == TcpProbeResult::Open) {
+            LOG_INFO("WiFi", "Wireless ADB already reachable on " + serial + ", skipping ADB restart");
+            continue;
+        }
+        // Without a WiFi address the restart only drops USB. The idle health check
+        // finishes the WiFi setup once the phone joins a network.
+        auto wlan = m_device.runAdbCommandResult("-s " + serial + " shell \"ip -4 addr show wlan0 2>/dev/null\"", 5000);
+        if (!wlan.succeeded() || wlan.standardOutput.find("inet ") == std::string::npos) {
+            LOG_INFO("WiFi", "WiFi is not connected on " + serial + ", skipping ADB restart for now");
+            continue;
+        }
         m_tcpipPortAttempted[serial] = now;
 
         LOG_INFO("WiFi", "Setting ADB network port 5555 on " + serial + " (was '" + value + "')");
@@ -10604,6 +11137,38 @@ void App::reconnectSavedWifiForUsb(const std::vector<DeviceInfo>& adbDevices) {
             ++it;
         }
     }
+}
+
+// WiFi often connects after the phone is already up over USB, for example right after
+// a reboot. Once the phone has a WiFi address, rerun the connection setup so the WiFi
+// channels and wireless ADB are added. Each address is tried once to avoid churn.
+void App::finishLateWifiSetup(const std::string& serial) {
+    if (isWifiSerial(serial) || companion::isSerial(serial) || !m_prefs.wifiAutoConnect) return;
+    if (m_wifiTransitionActive || m_tetheringInProgress || m_secondaryChannelType == "WiFi") return;
+    if (std::chrono::steady_clock::now() - m_lastTransferActivity < std::chrono::seconds(15)) return;
+    SavedWifiDevice* saved = nullptr;
+    for (auto& device : m_prefs.savedWifiDevices)
+        if (device.serial == serial && device.autoConnect && !device.wirelessDebugging) { saved = &device; break; }
+    if (!saved) return;
+
+    auto wlan = m_device.runAdbCommandResult("-s " + serial + " shell \"ip -4 addr show wlan0 2>/dev/null\"", 5000);
+    std::string ip;
+    auto inet = wlan.standardOutput.find("inet ");
+    if (wlan.succeeded() && inet != std::string::npos) {
+        auto slash = wlan.standardOutput.find('/', inet + 5);
+        if (slash != std::string::npos) ip = wlan.standardOutput.substr(inet + 5, slash - inet - 5);
+    }
+    if (ip.empty()) return;
+    auto& tried = m_lateWifiSetupTried[serial];
+    if (tried == ip) return;
+    tried = ip;
+    if (ip != saved->wifiIp) {
+        LOG_INFO("WiFi", "Saved WiFi address of " + serial + " changed from " + saved->wifiIp + " to " + ip);
+        saved->wifiIp = ip;
+        m_prefs.save();
+    }
+    LOG_INFO("WiFi", "WiFi is now connected on " + serial + ", adding WiFi channels");
+    onDeviceChanged();
 }
 
 void App::devicePollLoop() {
@@ -10894,7 +11459,9 @@ void App::devicePollLoop() {
             const std::string wifiIp = m_secondaryChannel.connectedHost();
             if (!wifiIp.empty() && wifiIp != "127.0.0.1") {
                 LOG_INFO("Poll", "USB disconnected, promoting direct WiFi channel at " + wifiIp);
-                if (m_device.connectDirectForSerial(m_lastDeviceSerial, wifiIp)) {
+                // A quick probe avoids a long connect timeout when the phone is gone entirely.
+                if (probeTcpEndpointState(wifiIp, AFM_PORT, 1000) == TcpProbeResult::Open &&
+                    m_device.connectDirectForSerial(m_lastDeviceSerial, wifiIp)) {
                     curSerial = m_lastDeviceSerial;
                     for (auto& channel : m_extraChannels) {
                         if (channel.isUsb && channel.dev)
@@ -10933,7 +11500,8 @@ void App::devicePollLoop() {
                 if (isWifiSerial(curSerial)) {
                     std::string wifiIp = curSerial.substr(0, curSerial.rfind(':'));
                     LOG_INFO("Poll", "USB disconnected, failing over primary directly to " + curSerial);
-                    if (m_device.connectDirectForSerial(curSerial, wifiIp)) {
+                    if (probeTcpEndpointState(wifiIp, AFM_PORT, 1000) == TcpProbeResult::Open &&
+                        m_device.connectDirectForSerial(curSerial, wifiIp)) {
                         deviceSession(0).serial = curSerial;
                         m_statusMessage = "USB disconnected, continuing over WiFi";
                         m_statusTime = std::chrono::steady_clock::now();
@@ -10978,7 +11546,6 @@ void App::devicePollLoop() {
                     }
                     m_statusMessage = "Device detected: " + model + " - initializing...";
                     m_statusTime = std::chrono::steady_clock::now();
-                    std::this_thread::sleep_for(std::chrono::seconds(1)); // brief settle
                     if (m_shutdownPoll) return;
                     // Don't restart server during active transfers - it kills existing connections
                     if (isBatchActive()) {
@@ -11180,6 +11747,7 @@ void App::devicePollLoop() {
                     }
                     maintainDeviceSessions(sessionDevices);
                     if (!m_pendingWifiReconnect.empty() && !isBatchActive()) reconnectSavedWifiForUsb(sessionDevices);
+                    if (!curSerial.empty() && m_device.isServerRunning() && !isBatchActive()) finishLateWifiSetup(curSerial);
                     if (!curSerial.empty() && !m_device.isServerRunning() && !isBatchActive() && !m_wifiTransitionActive) {
                         if (!isBatchActive()) {
                             LOG_INFO("Poll", "Device present but server not running - retrying");
@@ -11999,6 +12567,29 @@ void App::processBatchQueue() {
                 if (peerSlot != batchDeviceSlot) peerCancellation = batch->cancellation.track(deviceForSlot(peerSlot));
             }
         }
+        // Cancelling shuts down the session sockets to unblock the transfer. The server keeps
+        // running, so reconnect to it instead of letting the poll thread restart it.
+        DeviceClient* peerDev = nullptr;
+        if (peerCancellation) {
+            const int peerSlot = batchDeviceSlot == batch->srcDeviceSlot ? batch->dstDeviceSlot : batch->srcDeviceSlot;
+            peerDev = &deviceForSlot(peerSlot);
+        }
+        struct CancelReconnect {
+            std::shared_ptr<TransferBatch> batch;
+            DeviceClient& primary;
+            DeviceClient* peer;
+            std::unique_ptr<TransferCancellation<DeviceClient>::Registration>& primaryReg;
+            std::unique_ptr<TransferCancellation<DeviceClient>::Registration>& peerReg;
+            ~CancelReconnect() {
+                if (!primaryReg || !batch->stopRequested.load()) return;
+                primaryReg.reset();
+                peerReg.reset();
+                try {
+                    primary.reconnectToRunningServer();
+                    if (peer) peer->reconnectToRunningServer();
+                } catch (...) {}
+            }
+        } cancelReconnect{batch, batchDev, peerDev, primaryCancellation, peerCancellation};
         if (batch->stopRequested) { batch->state = BatchState::Stopped; continue; }
 
         if (!batch->isLocalCopy && !batch->isCrossDevice && !batchDev.isServerRunning()) {

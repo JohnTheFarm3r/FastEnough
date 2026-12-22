@@ -2,6 +2,14 @@
 #define IDI_APPICON 101
 IDI_APPICON ICON "app.ico"
 
+// Interface fonts (IBM Plex, SIL Open Font License 1.1, see fonts\OFL.txt)
+#include "..\\src\\resources.h"
+IDR_FONT_SANS_REGULAR  RCDATA "fonts\\IBMPlexSans-Regular.ttf"
+IDR_FONT_SANS_MEDIUM   RCDATA "fonts\\IBMPlexSans-Medium.ttf"
+IDR_FONT_SANS_SEMIBOLD RCDATA "fonts\\IBMPlexSans-SemiBold.ttf"
+IDR_FONT_MONO_REGULAR  RCDATA "fonts\\IBMPlexMono-Regular.ttf"
+IDR_FONT_MONO_MEDIUM   RCDATA "fonts\\IBMPlexMono-Medium.ttf"
+
 // Embedded AFM server binary (Android ARM64)
 #define IDR_AFM_SERVER 200
 IDR_AFM_SERVER RCDATA "..\\server\\afm-server"

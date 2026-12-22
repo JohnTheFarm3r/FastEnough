@@ -264,6 +264,7 @@ public:
     bool verifyConnection();
     bool connectDirect(const std::string& ip); // connect + verify + set state
     bool connectParallelFrom(const DeviceClient& source);
+    bool reconnectToRunningServer(); // reopen the last connection after a cancel interrupted it
     void setOwnsServer(bool owns) { m_ownsServer = owns; }
     void flushStaleData(); // invalidate a stream with unread data after a cancelled transfer
     bool tryEnableUsbTethering(const std::string& serial = ""); // attempt to enable tethering via adb shell
@@ -289,6 +290,7 @@ private:
                             uint64_t srcOffset, uint64_t dstOffset, uint64_t length,
                             bool range, ProgressCallback progress, RelayRangeStats* stats);
     void stopDeviceServerProcesses(const std::string& serial);
+    bool waitForHelperProcess(const std::string& serial, std::string* pidOutput = nullptr);
     bool sendAll(const void* data, size_t len);
     bool recvAll(void* data, size_t len);
     bool sendMsg(uint32_t cmd, const void* payload = nullptr, uint32_t len = 0);

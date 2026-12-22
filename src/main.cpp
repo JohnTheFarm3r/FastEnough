@@ -2,7 +2,11 @@
 #include "imgui.h"
 #include "imgui_impl_win32.h"
 #include "imgui_impl_dx11.h"
+#include "player.h"
 #include <d3d11.h>
+#include <dwmapi.h>
+#include <windowsx.h>
+#include <cmath>
 #include <tchar.h>
 #include <algorithm>
 #include <shobjidl.h>
@@ -226,6 +230,19 @@ static std::string GetLaunchApkPath() {
     return apk;
 }
 
+// Clip passed on the command line, either by the app itself or by "Open with" in Explorer.
+static std::wstring GetLaunchClipPath() {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    std::wstring clip;
+    for (int i = 1; argv && i < argc && clip.empty(); i++) {
+        const std::wstring value = argv[i];
+        if (value.size() > 6 && _wcsicmp(value.c_str() + value.size() - 6, L".mcraw") == 0) clip = value;
+    }
+    if (argv) LocalFree(argv);
+    return clip;
+}
+
 static std::string GetLogPath(const wchar_t* fileName) {
     PWSTR localAppData=nullptr;
     std::filesystem::path folder;
@@ -272,6 +289,15 @@ static LONG WINAPI UnhandledCrashLogger(EXCEPTION_POINTERS* info) {
 }
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
+    // Clips play in their own window and process, next to the file manager.
+    const std::wstring launchClipPath = GetLaunchClipPath();
+    if (!launchClipPath.empty()) {
+        g_crashLogPath = GetLogPath(L"crash.log");
+        SetUnhandledExceptionFilter(UnhandledCrashLogger);
+        EnableDpiAwareness();
+        return player::run(hInstance, launchClipPath);
+    }
+
     std::string launchApkPath = GetLaunchApkPath();
 
     // Single instance — if already running, bring existing window to front
@@ -320,6 +346,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT, 1400, 800,
         nullptr, nullptr, hInstance, nullptr);
+
+    // The app draws its own title bar. Keep the DWM shadow and snap behaviour by extending
+    // a one pixel frame into the client area, then recompute the frame without a caption.
+    {
+        MARGINS margins = {0, 0, 1, 0};
+        DwmExtendFrameIntoClientArea(hwnd, &margins);
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+    }
 
     if (!CreateDeviceD3D(hwnd)) {
         CleanupDeviceD3D();
@@ -539,6 +573,38 @@ static void RenderFrame() {
 
 #define RESIZE_TIMER_ID 1
 
+static int FrameMetric(HWND hwnd, int index) {
+    typedef int(WINAPI* GetSystemMetricsForDpiFn)(int, UINT);
+    typedef UINT(WINAPI* GetDpiForWindowFn)(HWND);
+    static auto metricsForDpi = (GetSystemMetricsForDpiFn)GetProcAddress(GetModuleHandleA("user32.dll"), "GetSystemMetricsForDpi");
+    static auto dpiForWindow = (GetDpiForWindowFn)GetProcAddress(GetModuleHandleA("user32.dll"), "GetDpiForWindow");
+    if (metricsForDpi && dpiForWindow) return metricsForDpi(index, dpiForWindow(hwnd));
+    return GetSystemMetrics(index);
+}
+
+// Hit testing for the custom title bar: resize edges, the caption drag area and client controls.
+static LRESULT CustomFrameHitTest(HWND hWnd, LPARAM lParam) {
+    POINT point = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+    ScreenToClient(hWnd, &point);
+    RECT client;
+    GetClientRect(hWnd, &client);
+    if (!IsZoomed(hWnd)) {
+        const int border = FrameMetric(hWnd, SM_CXFRAME) + FrameMetric(hWnd, SM_CXPADDEDBORDER);
+        const bool left = point.x < border, right = point.x >= client.right - border;
+        const bool top = point.y < border, bottom = point.y >= client.bottom - border;
+        if (top && left) return HTTOPLEFT;
+        if (top && right) return HTTOPRIGHT;
+        if (bottom && left) return HTBOTTOMLEFT;
+        if (bottom && right) return HTBOTTOMRIGHT;
+        if (left) return HTLEFT;
+        if (right) return HTRIGHT;
+        if (top) return HTTOP;
+        if (bottom) return HTBOTTOM;
+    }
+    if (g_pApp && g_pApp->isTitleBarDragArea((float)point.x, (float)point.y)) return HTCAPTION;
+    return HTCLIENT;
+}
+
 LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     // Drag-out to Explorer: when ImGui drag is active and mouse leaves client area,
     // release ImGui's capture and start OLE DoDragDrop
@@ -613,6 +679,34 @@ LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return true;
 
     switch (msg) {
+    case WM_NCCALCSIZE:
+        if (wParam) {
+            // No caption or visible frame. A maximized window still needs the frame inset so
+            // its content does not extend past the monitor edges.
+            if (IsZoomed(hWnd)) {
+                auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam);
+                const int padded = FrameMetric(hWnd, SM_CXPADDEDBORDER);
+                const int fx = FrameMetric(hWnd, SM_CXFRAME) + padded;
+                const int fy = FrameMetric(hWnd, SM_CYFRAME) + padded;
+                params->rgrc[0].left += fx;
+                params->rgrc[0].right -= fx;
+                params->rgrc[0].top += fy;
+                params->rgrc[0].bottom -= fy;
+            }
+            return 0;
+        }
+        break;
+    case WM_NCHITTEST:
+        return CustomFrameHitTest(hWnd, lParam);
+    case WM_NCACTIVATE:
+        // Prevent the default frame from being painted over the custom title bar.
+        return DefWindowProc(hWnd, msg, wParam, -1);
+    case WM_GETMINMAXINFO: {
+        auto* info = reinterpret_cast<MINMAXINFO*>(lParam);
+        info->ptMinTrackSize.x = (LONG)lround(760 * GetDpiScale(hWnd));
+        info->ptMinTrackSize.y = (LONG)lround(520 * GetDpiScale(hWnd));
+        return 0;
+    }
     case WM_SIZE:
         if (wParam == SIZE_MINIMIZED) return 0;
         g_ResizeWidth = (UINT)LOWORD(lParam);

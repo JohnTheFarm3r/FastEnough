@@ -205,15 +205,18 @@ void App::renderWifiPairingDialog() {
     auto* viewport = ImGui::GetMainViewport();
     ImGui::OpenPopup("WiFi ADB Pairing");
     ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Appearing, ImVec2(.5f, .5f));
-    ImGui::SetNextWindowSize(ImVec2(std::min(710 * s, viewport->WorkSize.x - 28 * s),
-        std::min(568 * s, viewport->WorkSize.y - 32 * s)), ImGuiCond_Always);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24 * s, 24 * s));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 12 * s);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12 * s, 10 * s));
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, theme.surface);
+    const float sc = ui::scale();
+    const ui::Tokens& t = ui::tok();
+    ImGui::SetNextWindowSize(ImVec2(std::round(std::min(680 * sc, viewport->WorkSize.x - 28 * sc)),
+        std::round(std::min(540 * sc, viewport->WorkSize.y - 32 * sc))), ImGuiCond_Always);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20 * sc, 18 * sc));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8 * sc);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(9 * sc, 7 * sc));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, t.surface);
     ImGui::PushStyleColor(ImGuiCol_Text, theme.text);
     ImGui::PushStyleColor(ImGuiCol_TextDisabled, theme.muted);
-    ImGui::PushStyleColor(ImGuiCol_Border, theme.border);
+    ImGui::PushStyleColor(ImGuiCol_Border, t.borderStrong);
     if (ImGui::BeginPopupModal("WiFi ADB Pairing", nullptr,
         ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar)) {
         auto close = [&]() {
@@ -225,27 +228,32 @@ void App::renderWifiPairingDialog() {
         };
         ImVec2 origin = ImGui::GetCursorScreenPos();
         const float width = ImGui::GetContentRegionAvail().x;
-        const float footerY = origin.y + ImGui::GetContentRegionAvail().y - 36 * s;
-        theme.tile(ui::Icon::Link, origin, 48, ImGui::GetStyleColorVec4(ImGuiCol_CheckMark));
-        theme.label(ImVec2(origin.x + 66 * s, origin.y), "Pair over WiFi", width - 110 * s, theme.text, 24, true);
-        theme.label(ImVec2(origin.x + 66 * s, origin.y + 32 * s), "Android 11 and later. No USB cable needed.", width - 110 * s, theme.muted, 13);
-        if (theme.button("##ClosePairing", "", ui::Icon::Close,
-            ImVec2(origin.x + width - 32 * s, origin.y), ImVec2(32 * s, 32 * s), theme.muted)) close();
+        const float buttonH = ui::footerButtonHeight();
+        const float footerY = std::round(origin.y + ImGui::GetContentRegionAvail().y - buttonH);
+        theme.tile(ui::Icon::Qr, origin, 36, t.accent);
+        {
+            ImFont* titleFont = ui::title();
+            ui::drawTextClipped(ImVec2(origin.x + 48 * sc, origin.y), "Pair over WiFi", width - 96 * sc, theme.color(theme.text), titleFont->FontSize, titleFont);
+            ui::drawTextClipped(ImVec2(origin.x + 48 * sc, origin.y + titleFont->FontSize + 4 * sc), "Android 11 and later. No USB cable needed.", width - 96 * sc, theme.color(theme.muted));
+        }
+        ImGui::SetCursorScreenPos(ImVec2(origin.x + width - 28 * sc, origin.y));
+        if (ui::button("##ClosePairing", ui::Icon::Close, ui::Appearance::Quiet, ImVec2(28 * sc, 28 * sc), "Close")) close();
         if (ImGui::IsKeyPressed(ImGuiKey_Escape)) close();
+        ImGui::GetWindowDrawList()->AddLine(ImVec2(ImGui::GetWindowPos().x, footerY - 14 * sc), ImVec2(ImGui::GetWindowPos().x + ImGui::GetWindowWidth(), footerY - 14 * sc), theme.color(t.border));
 
         const bool ready = !m_pairingReadyAddress.empty();
         {
-            const ImVec2 track(origin.x, origin.y + 70 * s);
-            const ImVec2 trackSize(360 * s, 40 * s);
+            const ImVec2 track(origin.x, std::round(origin.y + 54 * sc));
+            const ImVec2 trackSize(std::round(340 * sc), std::round(34 * sc));
             auto* draw = ImGui::GetWindowDrawList();
-            draw->AddRectFilled(track, ImVec2(track.x + trackSize.x, track.y + trackSize.y), theme.color(theme.background), 10 * s);
-            draw->AddRect(track, ImVec2(track.x + trackSize.x, track.y + trackSize.y), theme.color(theme.border), 10 * s);
+            draw->AddRectFilled(track, ImVec2(track.x + trackSize.x, track.y + trackSize.y), theme.color(t.field), 5 * sc);
+            draw->AddRect(track, ImVec2(track.x + trackSize.x, track.y + trackSize.y), theme.color(t.borderStrong), 5 * sc);
             for (int tab = 0; tab < 2; ++tab) {
                 bool active = m_pairingUseQr == (tab == 0);
                 ImGui::BeginDisabled(m_pairingDone || m_pairingWorkerBusy);
                 ImGui::SetCursorScreenPos(ImVec2(track.x + 4 * s + tab * (trackSize.x - 8 * s) * 0.5f, track.y + 4 * s));
                 if (ui::button(tab == 0 ? "Scan QR code##PairQr" : "Use pairing code##PairCode",
-                        tab == 0 ? ui::Icon::Link : ui::Icon::Settings,
+                        tab == 0 ? ui::Icon::Qr : ui::Icon::Settings,
                         active ? ui::Appearance::Selected : ui::Appearance::Quiet,
                         ImVec2((trackSize.x - 8 * s) * 0.5f, trackSize.y - 8 * s)) && !active) {
                     m_pairingUseQr = tab == 0;
@@ -255,16 +263,20 @@ void App::renderWifiPairingDialog() {
                 ImGui::EndDisabled();
             }
         }
-        ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + 124 * s));
-        ImGui::BeginChild("##PairingBody", ImVec2(width, std::max(50 * s, footerY - origin.y - 140 * s)), 0);
+        ImGui::SetCursorScreenPos(ImVec2(origin.x, std::round(origin.y + 104 * sc)));
+        ImGui::BeginChild("##PairingBody", ImVec2(width, std::max(50 * s, footerY - origin.y - 104 * sc - 28 * sc)), 0);
         if (ready) {
             ImVec2 p = ImGui::GetCursorScreenPos();
-            theme.tile(ui::Icon::Check, p, 56);
-            ImGui::SetCursorScreenPos(ImVec2(p.x + 76 * s, p.y + 2 * s));
+            theme.tile(ui::Icon::Check, p, 44, theme.green);
+            ImGui::SetCursorScreenPos(ImVec2(p.x + 58 * sc, p.y + 3 * sc));
+            ImGui::PushFont(ui::semibold());
             ImGui::TextColored(theme.green, "Connected successfully");
-            ImGui::SetCursorScreenPos(ImVec2(p.x + 76 * s, p.y + 31 * s));
+            ImGui::PopFont();
+            ImGui::SetCursorScreenPos(ImVec2(p.x + 58 * sc, p.y + 24 * sc));
+            ImGui::PushFont(ui::mono());
             ImGui::TextUnformatted(m_pairingReadyAddress.c_str());
-            ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + 84 * s));
+            ImGui::PopFont();
+            ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + 62 * sc));
             ImGui::TextWrapped("Your phone is saved and ready to open from Connections. Keep Wireless debugging enabled while you use WiFi.");
         } else if (m_pairingDone) {
             ImGui::TextColored(theme.green, "Phone paired");
@@ -286,9 +298,8 @@ void App::renderWifiPairingDialog() {
                 const float extent = pixel * (m_pairingQrSize + 8);
                 ImVec2 base(std::floor(p.x + (qrArea - extent) * .5f), std::floor(p.y));
                 auto* draw = ImGui::GetWindowDrawList();
-                ImVec4 glow = ImGui::GetStyleColorVec4(ImGuiCol_CheckMark); glow.w = 0.16f;
-                draw->AddRectFilled(ImVec2(base.x - 6 * s, base.y - 4 * s), ImVec2(base.x + extent + 6 * s, base.y + extent + 10 * s), theme.color(glow), 16 * s);
-                draw->AddRectFilled(base, ImVec2(base.x + extent, base.y + extent), IM_COL32_WHITE, 12 * s);
+                draw->AddRect(ImVec2(base.x - 1, base.y - 1), ImVec2(base.x + extent + 1, base.y + extent + 1), theme.color(t.borderStrong), 6 * sc);
+                draw->AddRectFilled(base, ImVec2(base.x + extent, base.y + extent), IM_COL32_WHITE, 6 * sc);
                 for (int y = 0; y < m_pairingQrSize; ++y) {
                     for (int x = 0; x < m_pairingQrSize; ++x) {
                         if (!m_pairingQrModules[y * m_pairingQrSize + x]) continue;
@@ -297,39 +308,35 @@ void App::renderWifiPairingDialog() {
                     }
                 }
                 const std::string expires = "Expires in " + std::to_string(std::max(0, static_cast<int>(m_pairingExpiresAt - now))) + " seconds";
-                const float expiresWidth = ImGui::GetFont()->CalcTextSizeA(12 * s, FLT_MAX, 0, expires.c_str()).x;
-                theme.label(ImVec2(p.x + std::max(0.0f, (qrArea - expiresWidth) * 0.5f), p.y + qrArea + 14 * s),
-                    expires, qrArea, theme.muted, 12);
+                ImFont* mono = ui::mono();
+                const float expiresWidth = ui::textSize(mono, mono->FontSize, expires.c_str()).x;
+                ui::drawTextClipped(ImVec2(std::round(p.x + std::max(0.0f, (qrArea - expiresWidth) * 0.5f)), p.y + qrArea + 12 * sc),
+                    expires, qrArea, theme.color(theme.muted), mono->FontSize, mono);
             } else {
-                theme.box(p, ImVec2(qrArea, qrArea), theme.raised, theme.surface, theme.border);
-                theme.label(ImVec2(p.x + 18 * s, p.y + qrArea * .38f), expired ? "QR code expired" : "QR code unavailable", qrArea - 36 * s, theme.text, 16, true);
-                if (theme.button("##RenewQrCard", "New QR code", ui::Icon::Refresh,
-                    ImVec2(p.x + 18 * s, p.y + qrArea * .57f), ImVec2(qrArea - 36 * s, 36 * s), theme.blue)) startWifiQrSession();
+                theme.box(p, ImVec2(qrArea, qrArea), t.raised, t.raised, t.borderStrong);
+                ImFont* bold = ui::semibold();
+                ui::drawTextClipped(ImVec2(p.x + 18 * sc, p.y + qrArea * .38f), expired ? "QR code expired" : "QR code unavailable", qrArea - 36 * sc, theme.color(theme.text), bold->FontSize, bold);
+                ImGui::SetCursorScreenPos(ImVec2(p.x + 18 * sc, std::round(p.y + qrArea * .55f)));
+                if (ui::button("New QR code##RenewQrCard", ui::Icon::Refresh, ui::Appearance::Secondary, ImVec2(qrArea - 36 * sc, 0))) startWifiQrSession();
             }
-            const float textX = p.x + qrArea + 28 * s;
+            const float textX = p.x + qrArea + 24 * sc;
             const char* titles[] = {"Open Wireless debugging", "Tap Pair device with QR code", "Scan this code"};
             const char* details[] = {"Settings > Developer options", "Use the scanner inside Android settings.", "Keep your phone and PC on the same WiFi network."};
             for (int i = 0; i < 3; ++i) {
-                float y = p.y + i * 80 * s;
+                float y = std::round(p.y + i * 72 * sc);
                 auto* stepDraw = ImGui::GetWindowDrawList();
-                const ImVec2 center(textX + 14 * s, y + 13 * s);
-                ui::gradientRect(stepDraw, ImVec2(center.x - 14 * s, center.y - 14 * s), ImVec2(center.x + 14 * s, center.y + 14 * s),
-                    m_theme.gradientPrimary, m_theme.gradientSecondary, 14 * s);
-                ImFont* numberFont = ui::semiboldFont ? ui::semiboldFont : ImGui::GetFont();
-                const std::string number = std::to_string(i + 1);
-                const ImVec2 numberSize = numberFont->CalcTextSizeA(14 * s, FLT_MAX, 0, number.c_str());
-                const ImVec4 mid((m_theme.gradientPrimary.x + m_theme.gradientSecondary.x) * 0.5f,
-                    (m_theme.gradientPrimary.y + m_theme.gradientSecondary.y) * 0.5f, (m_theme.gradientPrimary.z + m_theme.gradientSecondary.z) * 0.5f, 1);
-                stepDraw->AddText(numberFont, 14 * s, ImVec2(center.x - numberSize.x * 0.5f, center.y - numberSize.y * 0.5f),
-                    ui::brightness(mid) > 0.5f ? IM_COL32(10, 15, 24, 255) : IM_COL32(255, 255, 255, 255), number.c_str());
-                theme.label(ImVec2(textX + 42 * s, y + 3 * s), titles[i], width - qrArea - 70 * s, theme.text, 14, true);
-                ImGui::SetCursorScreenPos(ImVec2(textX + 42 * s, y + 27 * s));
+                ImFont* mono = ui::monoMedium();
+                const char number[] = { '0', static_cast<char>('1' + i), '\0' };
+                ImFont* bold = ui::semibold();
+                stepDraw->AddText(mono, mono->FontSize, ImVec2(textX, std::round(y + (bold->FontSize - mono->FontSize) * 0.5f + 1)), theme.color(t.accent), number);
+                ui::drawTextClipped(ImVec2(textX + 28 * sc, y), titles[i], width - qrArea - 60 * sc, theme.color(theme.text), bold->FontSize, bold);
+                ImGui::SetCursorScreenPos(ImVec2(textX + 28 * sc, y + bold->FontSize + 6 * sc));
                 ImGui::PushStyleColor(ImGuiCol_Text, theme.muted);
                 ImGui::TextWrapped("%s", details[i]);
                 ImGui::PopStyleColor();
             }
             if (!expired && m_pairingError.empty()) {
-                const ImVec2 status(textX, p.y + 3 * 80 * s);
+                const ImVec2 status(textX, p.y + 3 * 72 * sc);
                 auto* draw = ImGui::GetWindowDrawList();
                 const float angle = (float)ImGui::GetTime() * 4.0f;
                 draw->PathArcTo(ImVec2(status.x + 10 * s, status.y + 10 * s), 7 * s, angle, angle + 4.4f, 20);
@@ -361,10 +368,11 @@ void App::renderWifiPairingDialog() {
         ImGui::EndChild();
         ImGui::SetCursorScreenPos(ImVec2(origin.x, footerY));
         if (ui::button(ready ? "Done##CancelPairing" : "Cancel##CancelPairing", ui::Icon::None, ui::Appearance::Secondary,
-            ImVec2(110 * s, 38 * s))) close();
+            ImVec2(std::round(100 * sc), buttonH))) close();
+        const float primaryW = std::round(150 * sc);
         if (ready) {
-            ImGui::SetCursorScreenPos(ImVec2(origin.x + width - 160 * s, footerY));
-            if (ui::button("Open files##OpenPairedPhone", ui::Icon::Folder, ui::Appearance::Primary, ImVec2(160 * s, 38 * s))) {
+            ImGui::SetCursorScreenPos(ImVec2(origin.x + width - primaryW, footerY));
+            if (ui::button("Open files##OpenPairedPhone", ui::Icon::Folder, ui::Appearance::Primary, ImVec2(primaryW, buttonH))) {
                 std::string address = m_pairingReadyAddress;
                 FilePanel& panel = m_rightPanel;
                 if (!panel.isAndroid || panel.isApps || panel.isConnections) switchPanelMode(panel, true);
@@ -391,21 +399,21 @@ void App::renderWifiPairingDialog() {
                 parseAdbEndpoint(m_pairingIp).has_value() && std::string(m_pairingCode).size() == 6 &&
                     std::all_of(m_pairingCode, m_pairingCode + 6, [](unsigned char c) { return c >= '0' && c <= '9'; });
             ImGui::BeginDisabled(!valid || m_pairingWorkerBusy);
-            ImGui::SetCursorScreenPos(ImVec2(origin.x + width - 160 * s, footerY));
+            ImGui::SetCursorScreenPos(ImVec2(origin.x + width - primaryW, footerY));
             if (ui::button(m_pairingDone ? "Connect##SubmitPairing" : "Pair device##SubmitPairing", ui::Icon::Wifi,
-                    ui::Appearance::Primary, ImVec2(160 * s, 38 * s))) {
+                    ui::Appearance::Primary, ImVec2(primaryW, buttonH))) {
                 m_pairingExpiresAt = now + 30;
                 pollWifiPairing(m_pairingDone ? 2 : 1);
             }
             ImGui::EndDisabled();
         } else {
             ImGui::BeginDisabled(m_pairingWorkerBusy);
-            ImGui::SetCursorScreenPos(ImVec2(origin.x + width - 160 * s, footerY));
-            if (ui::button("New QR code##NewQr", ui::Icon::Refresh, ui::Appearance::Secondary, ImVec2(160 * s, 38 * s))) startWifiQrSession();
+            ImGui::SetCursorScreenPos(ImVec2(origin.x + width - primaryW, footerY));
+            if (ui::button("New QR code##NewQr", ui::Icon::Refresh, ui::Appearance::Secondary, ImVec2(primaryW, buttonH))) startWifiQrSession();
             ImGui::EndDisabled();
         }
         ImGui::EndPopup();
     }
     ImGui::PopStyleColor(4);
-    ImGui::PopStyleVar(3);
+    ImGui::PopStyleVar(4);
 }

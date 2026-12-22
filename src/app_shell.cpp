@@ -52,65 +52,150 @@ void App::switchWorkspace(Workspace workspace) {
     }
 }
 
-void App::renderNavRail(float width, float height) {
+void App::renderNavRail(float, float) {}
+
+bool App::isTitleBarDragArea(float x, float y) const {
+    if (y < 0 || y >= m_titleBarHeight) return false;
+    for (const ImVec4& r : m_titleBarControls)
+        if (x >= r.x && x < r.z && y >= r.y && y < r.w) return false;
+    return true;
+}
+
+void App::renderTitleBar(float height) {
     const float s = ui::scale();
+    const ui::Tokens& t = ui::tok();
     ImDrawList* draw = ImGui::GetWindowDrawList();
     const ImVec2 origin = ImGui::GetWindowPos();
-    const bool light = m_resolvedLightTheme;
-    const ImVec4 railBg = light ? ImVec4(0.925f,0.937f,0.953f,1) : ImVec4(0.043f,0.055f,0.075f,1);
-    draw->AddRectFilled(origin, ImVec2(origin.x + width, origin.y + height), ImGui::GetColorU32(railBg));
-    draw->AddLine(ImVec2(origin.x + width - 1, origin.y), ImVec2(origin.x + width - 1, origin.y + height), ImGui::GetColorU32(ImGuiCol_Border));
+    const float width = ImGui::GetWindowWidth();
+    const float centerY = std::round(origin.y + height * 0.5f);
+    m_titleBarHeight = height;
+    m_titleBarControls.clear();
+    draw->AddRectFilled(origin, ImVec2(origin.x + width, origin.y + height), ui::col(t.titleBar));
 
-    // App mark
+    // App mark: outlined square with a mono F.
+    float x = origin.x + std::round(12 * s);
     {
-        const float size = 32 * s;
-        const ImVec2 a(origin.x + (width - size) * 0.5f, origin.y + 12 * s);
-        const ImVec4 accent = ImGui::GetStyleColorVec4(ImGuiCol_CheckMark);
-        draw->AddRectFilled(a, ImVec2(a.x + size, a.y + size), ImGui::GetColorU32(accent), 8 * s);
-        ImFont* font = ui::semiboldFont ? ui::semiboldFont : ImGui::GetFont();
-        const float fontSize = ImGui::GetFontSize();
-        const ImVec2 letter = font->CalcTextSizeA(fontSize, FLT_MAX, 0, "F");
-        draw->AddText(font, fontSize, ImVec2(std::round(a.x + (size - letter.x) * 0.5f), std::round(a.y + (size - letter.y) * 0.5f)),
-            ui::brightness(accent) > 0.6f ? IM_COL32(10,15,24,255) : IM_COL32(255,255,255,255), "F");
+        const float size = std::round(18 * s);
+        const ImVec2 a(x, std::round(centerY - size * 0.5f));
+        draw->AddRect(a, ImVec2(a.x + size, a.y + size), ui::col(t.accent), 3 * s, 0, std::max(1.0f, 1.5f * s));
+        ImFont* font = ui::monoMedium();
+        const ImVec2 letter = ui::textSize(font, font->FontSize, "F");
+        draw->AddText(font, font->FontSize, ImVec2(std::round(a.x + (size - letter.x) * 0.5f), std::round(a.y + (size - font->FontSize) * 0.5f)),
+            ui::col(t.accent), "F");
+        x += size + std::round(10 * s);
     }
+    ImFont* bold = ui::semibold();
+    const float nameW = ui::textSize(bold, bold->FontSize, "Fast Enough?").x;
+    draw->AddText(bold, bold->FontSize, ImVec2(x, std::round(centerY - bold->FontSize * 0.5f)), ui::col(t.text), "Fast Enough?");
+    x += nameW + std::round(10 * s);
 
-    const float itemW = width - 12 * s, itemH = 54 * s;
-    ImFont* labelFont = ImGui::GetFont();
-    const float labelSize = std::max(11.0f * s, ImGui::GetFontSize() * 0.82f);
-    auto item = [&](const char* id, const char* label, ui::Icon glyph, float y, bool selected) {
-        const ImVec2 a(origin.x + 6 * s, y);
-        ImGui::SetCursorScreenPos(a);
-        const bool pressed = ImGui::InvisibleButton(id, ImVec2(itemW, itemH));
+    // Window controls.
+    const float buttonW = std::round(44 * s);
+    const float controlsW = buttonW * 3;
+    const float controlsX = origin.x + width - controlsW;
+    auto windowButton = [&](const char* id, ui::Icon glyph, float bx, bool close) {
+        ImGui::SetCursorScreenPos(ImVec2(bx, origin.y));
+        const bool pressed = ImGui::InvisibleButton(id, ImVec2(buttonW, height));
         const bool hovered = ImGui::IsItemHovered();
-        if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-        if (selected || hovered)
-            draw->AddRectFilled(a, ImVec2(a.x + itemW, a.y + itemH),
-                ImGui::GetColorU32(selected ? ImGuiCol_Header : ImGuiCol_ButtonHovered), 8 * s);
-        const ImU32 ink = ImGui::GetColorU32(selected || hovered ? ImGuiCol_Text : ImGuiCol_TextDisabled);
-        const ImVec2 textSize = labelFont->CalcTextSizeA(labelSize, FLT_MAX, 0, label);
-        const float iconSize = 18 * s;
-        const float gap = 5 * s;
-        const float top = a.y + (itemH - iconSize - gap - textSize.y) * 0.5f;
-        ui::icon(glyph, ImVec2(std::round(a.x + (itemW - iconSize) * 0.5f), std::round(top)), iconSize, ink);
-        draw->AddText(labelFont, labelSize, ImVec2(std::round(a.x + (itemW - textSize.x) * 0.5f), std::round(top + iconSize + gap)), ink, label);
+        const bool held = ImGui::IsItemActive();
+        m_titleBarControls.push_back(ImVec4(bx - origin.x, 0, bx - origin.x + buttonW, height));
+        if (hovered || held) {
+            const ImVec4 fill = close ? ui::hex(held ? 0xA3261A : 0xC42B1C) : (held ? t.pressed : t.hover);
+            draw->AddRectFilled(ImVec2(bx, origin.y), ImVec2(bx + buttonW, origin.y + height), ui::col(fill));
+        }
+        const float glyphSize = std::round(14 * s);
+        const ImVec4 ink = close && (hovered || held) ? ui::hex(0xFFFFFF) : hovered ? t.text : t.muted;
+        ui::icon(glyph, ImVec2(std::round(bx + (buttonW - glyphSize) * 0.5f), std::round(centerY - glyphSize * 0.5f)), glyphSize, ui::col(ink));
         return pressed;
     };
+    const bool maximized = g_mainHwnd && IsZoomed(g_mainHwnd);
+    if (windowButton("##WindowMinimize", ui::Icon::Minimize, controlsX, false) && g_mainHwnd) ShowWindow(g_mainHwnd, SW_MINIMIZE);
+    ui::tooltip("Minimize");
+    if (windowButton("##WindowMaximize", maximized ? ui::Icon::Restore : ui::Icon::Maximize, controlsX + buttonW, false) && g_mainHwnd)
+        ShowWindow(g_mainHwnd, maximized ? SW_RESTORE : SW_MAXIMIZE);
+    ui::tooltip(maximized ? "Restore" : "Maximize");
+    if (windowButton("##WindowClose", ui::Icon::Close, controlsX + buttonW * 2, true) && g_mainHwnd) PostMessageW(g_mainHwnd, WM_CLOSE, 0, 0);
+    ui::tooltip("Close");
 
+    // Command search, right aligned before the window controls.
+    const float searchH = std::round(26 * s);
+    const float searchRight = controlsX - std::round(10 * s);
+    const float searchW = std::round(std::min(360 * s, searchRight - x - 24 * s));
+    if (searchW > 140 * s) {
+        const ImVec2 a(std::round(searchRight - searchW), std::round(centerY - searchH * 0.5f));
+        const ImVec2 b(a.x + searchW, a.y + searchH);
+        ImGui::SetCursorScreenPos(a);
+        if (ImGui::InvisibleButton("##CommandSearch", ImVec2(searchW, searchH))) m_showCommandPalette = true;
+        const bool hovered = ImGui::IsItemHovered();
+        if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_TextInput);
+        m_titleBarControls.push_back(ImVec4(a.x - origin.x, a.y - origin.y, b.x - origin.x, b.y - origin.y));
+        draw->AddRectFilled(a, b, ui::col(t.field), 4 * s);
+        draw->AddRect(a, b, ui::col(hovered ? t.borderStrong : t.border), 4 * s);
+        const float glyph = std::round(13 * s);
+        ui::icon(ui::Icon::Search, ImVec2(a.x + std::round(9 * s), std::round(centerY - glyph * 0.5f)), glyph, ui::col(t.dim));
+        ImFont* mono = ui::monoMedium();
+        const char* key = "Ctrl+K";
+        const float keyW = ui::textSize(mono, mono->FontSize, key).x;
+        draw->AddText(mono, mono->FontSize, ImVec2(std::round(b.x - 9 * s - keyW), std::round(centerY - mono->FontSize * 0.5f)), ui::col(t.muted), key);
+        ui::drawTextCentered(ImVec2(a.x + std::round(28 * s), 0), centerY, "Search commands", b.x - 20 * s - keyW - (a.x + 28 * s), ui::col(t.dim));
+        // App subtitle only when there is room between the name and the search field.
+        const float subtitleW = ImGui::CalcTextSize("Android File Explorer").x;
+        if (x + subtitleW + 16 * s < a.x)
+            ui::drawTextCentered(ImVec2(x, 0), centerY, "Android File Explorer", subtitleW + 2, ui::col(t.dim));
+    } else {
+        ui::drawTextCentered(ImVec2(x, 0), centerY, "Android File Explorer", std::max(0.0f, controlsX - x - 12 * s), ui::col(t.dim));
+    }
+}
+
+void App::renderTopNav(float height) {
+    const float s = ui::scale();
+    const ui::Tokens& t = ui::tok();
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    const float width = ImGui::GetContentRegionAvail().x;
+    draw->AddRectFilled(origin, ImVec2(origin.x + width, origin.y + height), ui::col(t.canvas));
+    draw->AddLine(ImVec2(origin.x, origin.y + height - 1), ImVec2(origin.x + width, origin.y + height - 1), ui::col(t.border));
+    ImFont* font = ui::medium();
+    const float glyph = std::round(15 * s);
+    const float pad = std::round(14 * s);
+    const float gap = std::round(8 * s);
+    auto tabWidth = [&](const char* label) { return std::round(pad * 2 + glyph + gap + ui::textSize(font, font->FontSize, label).x); };
+    auto tab = [&](const char* id, const char* label, ui::Icon icon, float x, bool selected) {
+        const float w = tabWidth(label);
+        ImGui::SetCursorScreenPos(ImVec2(x, origin.y));
+        const bool pressed = ImGui::InvisibleButton(id, ImVec2(w, height - 1));
+        const bool hovered = ImGui::IsItemHovered();
+        if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        const ImVec4 ink = selected || hovered ? t.text : t.muted;
+        const float cy = origin.y + (height - 1) * 0.5f;
+        ui::icon(icon, ImVec2(x + pad, std::round(cy - glyph * 0.5f)), glyph, ui::col(selected ? t.accent : ink));
+        draw->AddText(font, font->FontSize, ImVec2(x + pad + glyph + gap, std::round(cy - font->FontSize * 0.5f)), ui::col(ink), label);
+        if (selected) draw->AddRectFilled(ImVec2(x, origin.y + height - std::round(2 * s)), ImVec2(x + w, origin.y + height), ui::col(t.accent));
+        return pressed;
+    };
     const Workspace current = currentWorkspace();
-    float y = origin.y + 60 * s;
-    const float step = itemH + 4 * s;
-    if (item("##NavFiles", "Files", ui::Icon::Folder, y, current == Workspace::Files)) switchWorkspace(Workspace::Files);
-    y += step;
-    if (item("##NavApps", "Apps", ui::Icon::Apps, y, current == Workspace::Apps)) switchWorkspace(Workspace::Apps);
-    y += step;
-    if (item("##NavBackups", "Backups", ui::Icon::Backup, y, current == Workspace::Backups)) switchWorkspace(Workspace::Backups);
-    y += step;
-    if (item("##NavDevices", "Devices", ui::Icon::Phone, y, current == Workspace::Devices)) switchWorkspace(Workspace::Devices);
-
-    float bottom = origin.y + height - 12 * s - itemH;
-    if (item("##NavSettings", "Settings", ui::Icon::Settings, bottom, current == Workspace::Settings)) switchWorkspace(Workspace::Settings);
-    bottom -= step;
-    if (item("##NavActivity", "Activity", ui::Icon::Log, bottom, m_showDebugWindow)) m_showDebugWindow = !m_showDebugWindow;
+    float x = origin.x + std::round(6 * s);
+    struct Item { const char* id; const char* label; ui::Icon icon; Workspace workspace; };
+    const Item left[] = {
+        {"##NavFiles", "Files", ui::Icon::Folder, Workspace::Files},
+        {"##NavApps", "Apps", ui::Icon::Apps, Workspace::Apps},
+        {"##NavBackups", "Backups", ui::Icon::Backup, Workspace::Backups},
+        {"##NavDevices", "Devices", ui::Icon::Phone, Workspace::Devices},
+    };
+    for (const auto& item : left) {
+        if (tab(item.id, item.label, item.icon, x, current == item.workspace)) switchWorkspace(item.workspace);
+        x += tabWidth(item.label);
+    }
+    float right = origin.x + width - std::round(6 * s);
+    right -= tabWidth("Settings");
+    if (tab("##NavSettings", "Settings", ui::Icon::Settings, right, current == Workspace::Settings)) switchWorkspace(Workspace::Settings);
+    ui::tooltip("Settings");
+    right -= tabWidth("Activity");
+    if (right > x + 8 * s) {
+        if (tab("##NavActivity", "Activity", ui::Icon::Log, right, m_showDebugWindow)) m_showDebugWindow = !m_showDebugWindow;
+        ui::tooltip("Activity log (F12)");
+    }
+    ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + height));
 }
 
 namespace {
@@ -291,11 +376,11 @@ void App::renderCommandPalette() {
 
     ImGuiViewport* viewport = ImGui::GetMainViewport();
     const float width = std::min(680 * s, viewport->WorkSize.x - 40 * s);
-    ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + (viewport->WorkSize.x - width) * 0.5f, viewport->WorkPos.y + 72 * s));
+    ImGui::SetNextWindowPos(ImVec2(std::round(viewport->WorkPos.x + (viewport->WorkSize.x - width) * 0.5f), std::round(viewport->WorkPos.y + 64 * s)));
     ImGui::SetNextWindowSize(ImVec2(width, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10 * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8 * s);
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize;
     if (!ImGui::BeginPopupModal("##CommandPalette", nullptr, flags)) {
@@ -308,23 +393,24 @@ void App::renderCommandPalette() {
 
     // Search field
     {
-        const float fieldH = 52 * s;
+        const float fieldH = std::round(48 * s);
         const ImVec2 a = ImGui::GetCursorScreenPos();
         ImDrawList* draw = ImGui::GetWindowDrawList();
-        ui::icon(ui::Icon::Search, ImVec2(a.x + 18 * s, a.y + (fieldH - 18 * s) * 0.5f), 18 * s, ImGui::GetColorU32(ImGuiCol_TextDisabled));
+        ui::icon(ui::Icon::Search, ImVec2(a.x + 16 * s, std::round(a.y + (fieldH - 16 * s) * 0.5f)), std::round(16 * s), ui::col(ui::tok().dim));
         const char* esc = "Esc";
-        const ImVec2 escSize = ImGui::CalcTextSize(esc);
-        const ImVec2 capMin(a.x + width - 18 * s - escSize.x - 12 * s, a.y + (fieldH - escSize.y) * 0.5f - 3 * s);
-        const ImVec2 capMax(a.x + width - 18 * s, capMin.y + escSize.y + 6 * s);
-        draw->AddRect(capMin, capMax, ImGui::GetColorU32(ImGuiCol_Border), 4 * s);
-        draw->AddText(ImVec2(capMin.x + 6 * s, capMin.y + 3 * s), ImGui::GetColorU32(ImGuiCol_TextDisabled), esc);
-        ImGui::SetCursorScreenPos(ImVec2(a.x + 46 * s, a.y + (fieldH - ImGui::GetFrameHeight()) * 0.5f));
+        ImFont* mono = ui::monoMedium();
+        const ImVec2 escSize = ui::textSize(mono, mono->FontSize, esc);
+        const ImVec2 capMin(std::round(a.x + width - 16 * s - escSize.x - 12 * s), std::round(a.y + (fieldH - mono->FontSize) * 0.5f - 4 * s));
+        const ImVec2 capMax(std::round(a.x + width - 16 * s), capMin.y + std::round(mono->FontSize + 8 * s));
+        draw->AddRect(capMin, capMax, ui::col(ui::tok().borderStrong), 3 * s);
+        draw->AddText(mono, mono->FontSize, ImVec2(capMin.x + 6 * s, capMin.y + 4 * s), ui::col(ui::tok().muted), esc);
+        ImGui::SetCursorScreenPos(ImVec2(a.x + 42 * s, std::round(a.y + (fieldH - ImGui::GetFrameHeight()) * 0.5f)));
         ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0, 0, 0, 0));
         ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0, 0, 0, 0));
         ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0, 0, 0, 0));
         ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0);
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, ImGui::GetStyle().FramePadding.y));
-        ImGui::SetNextItemWidth(capMin.x - a.x - 46 * s - 12 * s);
+        ImGui::SetNextItemWidth(capMin.x - a.x - 42 * s - 12 * s);
         if (m_commandPaletteFocus) { ImGui::SetKeyboardFocusHere(); m_commandPaletteFocus = false; }
         if (ImGui::InputTextWithHint("##CommandQuery", "Type a command or device", m_commandQuery, sizeof(m_commandQuery)))
             m_commandSelection = 0;
@@ -340,7 +426,7 @@ void App::renderCommandPalette() {
     if ((ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter)) && !visible.empty()) run = visible[m_commandSelection];
     if (ImGui::IsKeyPressed(ImGuiKey_Escape)) close = true;
 
-    const float rowH = 32 * s, groupH = 30 * s;
+    const float rowH = std::round(30 * s), groupH = std::round(28 * s);
     float listH = 8 * s;
     {
         const char* group = nullptr;
@@ -366,9 +452,7 @@ void App::renderCommandPalette() {
             if (!group || strcmp(group, command.group) != 0) {
                 group = command.group;
                 const ImVec2 a = ImGui::GetCursorScreenPos();
-                const float small = std::max(11.0f * s, ImGui::GetFontSize() * 0.82f);
-                draw->AddText(ImGui::GetFont(), small, ImVec2(a.x + 18 * s, a.y + groupH - small - 6 * s),
-                    ImGui::GetColorU32(ImGuiCol_TextDisabled), group);
+                ui::drawCaption(ImVec2(a.x + 16 * s, std::round(a.y + groupH - ui::caption()->FontSize - 6 * s)), group, ui::col(ui::tok().dim));
                 ImGui::Dummy(ImVec2(innerW, groupH));
             }
             const ImVec2 a = ImGui::GetCursorScreenPos();
@@ -380,18 +464,20 @@ void App::renderCommandPalette() {
                 m_commandSelection = position;
             const bool selected = position == m_commandSelection;
             if (selected) {
-                draw->AddRectFilled(ImVec2(a.x + 6 * s, a.y), ImVec2(a.x + innerW - 6 * s, a.y + rowH), ImGui::GetColorU32(ImGuiCol_Header), 6 * s);
+                draw->AddRectFilled(ImVec2(a.x + 6 * s, a.y), ImVec2(a.x + innerW - 6 * s, a.y + rowH), ui::col(ui::alpha(ui::tok().accent, 0.12f)), 4 * s);
+                draw->AddRectFilled(ImVec2(a.x + 6 * s, a.y), ImVec2(a.x + 6 * s + std::round(2 * s), a.y + rowH), ui::col(ui::tok().accent));
                 if (keyboardMoved) ImGui::SetScrollHereY(0.5f);
             }
             if (clicked && command.enabled) run = visible[position];
-            const float textY = a.y + (rowH - ImGui::GetTextLineHeight()) * 0.5f;
+            const float textY = std::round(a.y + (rowH - ImGui::GetFontSize()) * 0.5f);
             const ImU32 ink = ImGui::GetColorU32(command.enabled ? ImGuiCol_Text : ImGuiCol_TextDisabled);
-            float right = a.x + innerW - 18 * s;
+            float right = a.x + innerW - 16 * s;
             if (command.shortcut) {
-                const ImVec2 keySize = ImGui::CalcTextSize(command.shortcut);
-                const ImVec2 capMin(right - keySize.x - 12 * s, a.y + (rowH - keySize.y) * 0.5f - 3 * s);
-                draw->AddRect(capMin, ImVec2(right, capMin.y + keySize.y + 6 * s), ImGui::GetColorU32(ImGuiCol_Border), 4 * s);
-                draw->AddText(ImVec2(capMin.x + 6 * s, capMin.y + 3 * s), ImGui::GetColorU32(ImGuiCol_TextDisabled), command.shortcut);
+                ImFont* mono = ui::monoMedium();
+                const ImVec2 keySize = ui::textSize(mono, mono->FontSize, command.shortcut);
+                const ImVec2 capMin(std::round(right - keySize.x - 12 * s), std::round(a.y + (rowH - mono->FontSize) * 0.5f - 4 * s));
+                draw->AddRect(capMin, ImVec2(std::round(right), capMin.y + std::round(mono->FontSize + 8 * s)), ui::col(ui::tok().borderStrong), 3 * s);
+                draw->AddText(mono, mono->FontSize, ImVec2(capMin.x + 6 * s, capMin.y + 4 * s), ui::col(ui::tok().muted), command.shortcut);
                 right = capMin.x - 12 * s;
             }
             const float labelX = a.x + 18 * s;
@@ -472,41 +558,55 @@ bool App::diskSpaceFor(const FilePanel& panel, uint64_t& total, uint64_t& free) 
 
 void App::renderPaneFooter(FilePanel& panel) {
     const float s = ui::scale();
-    const float height = std::max(30 * s, ImGui::GetFontSize() + 14 * s);
-    const ImVec2 a = ImGui::GetCursorScreenPos();
-    const float width = ImGui::GetContentRegionAvail().x;
+    const ui::Tokens& t = ui::tok();
+    const float height = std::round(28 * s);
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    ImGuiWindow* window = ImGui::GetCurrentWindow();
+    const float left = window->Pos.x, width = window->Size.x;
+    const float bottom = std::max(origin.y + height, window->Pos.y + window->Size.y);
+    const float top = bottom - height;
     ImDrawList* draw = ImGui::GetWindowDrawList();
-    draw->AddLine(ImVec2(a.x - 12 * s, a.y), ImVec2(a.x + width + 12 * s, a.y), ImGui::GetColorU32(ImGuiCol_Border));
-    const float textY = a.y + (height - ImGui::GetTextLineHeight()) * 0.5f;
-    const ImU32 muted = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+    draw->AddLine(ImVec2(left, top), ImVec2(left + width, top), ui::col(t.border));
+    ImFont* mono = ui::mono();
+    const float centerY = std::round(top + height * 0.5f);
+    const float textY = std::round(centerY - mono->FontSize * 0.5f);
+    const ImU32 muted = ui::col(t.muted);
+    const float pad = std::round(12 * s);
 
     const int items = panel.cachedEntryCount == panel.entryCount() ? (int)panel.filteredIndices.size() : panel.entryCount();
     std::string count = std::to_string(items) + (items == 1 ? " item" : " items");
-    float x = a.x;
-    draw->AddText(ImVec2(x, textY), muted, count.c_str());
-    x += ImGui::CalcTextSize(count.c_str()).x + 14 * s;
-    if (!panel.selectedIndices.empty()) {
-        const std::string selection = std::to_string(panel.selectedIndices.size()) + " selected, " + formatSize(panel.selectedFileSize());
-        draw->AddText(ImVec2(x, textY), ImGui::GetColorU32(ImGuiCol_Text), selection.c_str());
-        x += ImGui::CalcTextSize(selection.c_str()).x + 14 * s;
-    }
+    float x = left + pad;
+    draw->AddText(mono, mono->FontSize, ImVec2(x, textY), muted, count.c_str());
+    x += ui::textSize(mono, mono->FontSize, count.c_str()).x + std::round(14 * s);
+    const float right = left + width - pad;
+    float spaceLeft = right;
 
     uint64_t total = 0, free = 0;
     if (diskSpaceFor(panel, total, free)) {
-        const std::string space = formatSize(free) + " free of " + formatSize(total);
-        const float barW = 72 * s;
-        const float textW = ImGui::CalcTextSize(space.c_str()).x;
-        const float right = a.x + width;
-        if (right - barW - 10 * s - textW > x) {
-            const float barY = a.y + height * 0.5f - 2 * s;
-            draw->AddRectFilled(ImVec2(right - barW, barY), ImVec2(right, barY + 4 * s), ImGui::GetColorU32(ImGuiCol_FrameBgHovered), 2 * s);
+        const std::string space = formatSize(free) + " free / " + formatSize(total);
+        const float barW = std::round(80 * s);
+        const float barH = std::round(6 * s);
+        const float textW = ui::textSize(mono, mono->FontSize, space.c_str()).x;
+        if (right - barW - 10 * s - textW > x + 40 * s) {
+            const float barY = std::round(centerY - barH * 0.5f);
+            draw->AddRectFilled(ImVec2(right - barW, barY), ImVec2(right, barY + barH), ui::col(t.border), 1 * s);
             const float used = total ? 1.0f - (float)((double)free / (double)total) : 0.0f;
             const bool low = total && free < total / 10;
-            ImVec4 fill = low ? ImVec4(0.91f, 0.42f, 0.36f, 1) : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
-            draw->AddRectFilled(ImVec2(right - barW, barY), ImVec2(right - barW + barW * std::clamp(used, 0.0f, 1.0f), barY + 4 * s),
-                ImGui::GetColorU32(fill), 2 * s);
-            draw->AddText(ImVec2(right - barW - 10 * s - textW, textY), muted, space.c_str());
+            draw->AddRectFilled(ImVec2(right - barW, barY), ImVec2(std::round(right - barW + barW * std::clamp(used, 0.0f, 1.0f)), barY + barH),
+                ui::col(low ? t.red : t.accent), 1 * s);
+            spaceLeft = right - barW - std::round(10 * s) - textW;
+            draw->AddText(mono, mono->FontSize, ImVec2(std::round(spaceLeft), textY), muted, space.c_str());
+            spaceLeft -= std::round(14 * s);
+        } else if (right - textW > x + 40 * s) {
+            spaceLeft = right - textW;
+            draw->AddText(mono, mono->FontSize, ImVec2(std::round(spaceLeft), textY), muted, space.c_str());
+            spaceLeft -= std::round(14 * s);
         }
     }
-    ImGui::Dummy(ImVec2(width, height));
+    if (!panel.selectedIndices.empty()) {
+        const std::string selection = std::to_string(panel.selectedIndices.size()) + " selected, " + formatSize(panel.selectedFileSize());
+        ui::drawTextClipped(ImVec2(x, textY), selection, std::max(0.0f, spaceLeft - x), ui::col(t.text2), mono->FontSize, mono);
+    }
+    ImGui::SetCursorScreenPos(ImVec2(origin.x, top));
+    ImGui::Dummy(ImVec2(1, height));
 }

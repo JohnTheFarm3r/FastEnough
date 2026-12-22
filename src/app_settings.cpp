@@ -7,7 +7,7 @@
 namespace {
 const char* kSettingsSections[] = {"General", "Transfers", "ADB", "Appearance", "Keyboard shortcuts", "About"};
 
-float settingsRowHeight() { return std::round(std::max(52 * ui::scale(), ImGui::GetFontSize() * 2 + 24 * ui::scale())); }
+float settingsRowHeight() { return std::round(std::max(54 * ui::scale(), ImGui::GetFontSize() * 2 + 26 * ui::scale())); }
 
 // One settings row: title (and optional one-line note) on the left, control on the right.
 // Returns the screen position where the control should be placed.
@@ -27,14 +27,14 @@ SettingsRow beginSettingsRow(const char* title, const char* note, float controlW
     const float textWidth = std::max(40 * s, width - controlWidth - 32 * s);
     const float line = ImGui::GetTextLineHeight();
     if (note && *note) {
-        const float gap = 3 * s;
+        const float gap = 4 * s;
         const float top = std::round(p.y + (height - line * 2 - gap) * 0.5f);
-        ui::drawTextClipped(ImVec2(p.x, top), title, textWidth, ImGui::GetColorU32(ImGuiCol_Text));
-        ui::drawTextClipped(ImVec2(p.x, top + line + gap), note, textWidth, ImGui::GetColorU32(ImGuiCol_TextDisabled));
+        ui::drawTextClipped(ImVec2(p.x, top), title, textWidth, ui::col(ui::tok().text));
+        ui::drawTextClipped(ImVec2(p.x, top + line + gap), note, textWidth, ui::col(ui::tok().muted));
     } else {
-        ui::drawTextClipped(ImVec2(p.x, std::round(p.y + (height - line) * 0.5f)), title, textWidth, ImGui::GetColorU32(ImGuiCol_Text));
+        ui::drawTextClipped(ImVec2(p.x, std::round(p.y + (height - line) * 0.5f)), title, textWidth, ui::col(ui::tok().text));
     }
-    draw->AddLine(ImVec2(p.x, p.y + height - 1), ImVec2(p.x + width, p.y + height - 1), ImGui::GetColorU32(ImGuiCol_Border));
+    draw->AddLine(ImVec2(p.x, p.y + height - 1), ImVec2(p.x + width, p.y + height - 1), ui::col(ui::tok().divider));
     return {p.x, ImVec2(p.x + width - controlWidth, p.y), controlWidth, height};
 }
 
@@ -49,7 +49,7 @@ void placeControl(const SettingsRow& row, float height) {
 
 bool toggleRow(const char* id, const char* title, const char* note, bool* value) {
     const float s = ui::scale();
-    const float w = 40 * s, h = 22 * s;
+    const float w = std::round(36 * s), h = std::round(20 * s);
     SettingsRow row = beginSettingsRow(title, note, w);
     placeControl(row, h);
     const ImVec2 a = ImGui::GetCursorScreenPos();
@@ -58,12 +58,12 @@ bool toggleRow(const char* id, const char* title, const char* note, bool* value)
     const bool hovered = ImGui::IsItemHovered();
     if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     ImDrawList* draw = ImGui::GetWindowDrawList();
-    const ImVec4 accent = ImGui::GetStyleColorVec4(ImGuiCol_CheckMark);
-    draw->AddRectFilled(a, ImVec2(a.x + w, a.y + h), *value ? ImGui::GetColorU32(accent) : ImGui::GetColorU32(ImGuiCol_FrameBgHovered), h * 0.5f);
-    if (!*value) draw->AddRect(a, ImVec2(a.x + w, a.y + h), ImGui::GetColorU32(ImGuiCol_Border), h * 0.5f);
+    const ui::Tokens& t = ui::tok();
+    draw->AddRectFilled(a, ImVec2(a.x + w, a.y + h), ui::col(*value ? (hovered ? ui::shade(t.accent, 0.08f) : t.accent) : t.field), h * 0.5f);
+    if (!*value) draw->AddRect(a, ImVec2(a.x + w, a.y + h), ui::col(hovered ? t.muted : t.borderStrong), h * 0.5f);
     const float knob = h * 0.5f - 3 * s;
     const float cx = *value ? a.x + w - h * 0.5f : a.x + h * 0.5f;
-    draw->AddCircleFilled(ImVec2(cx, a.y + h * 0.5f), knob, *value ? IM_COL32(255, 255, 255, 255) : ImGui::GetColorU32(ImGuiCol_TextDisabled));
+    draw->AddCircleFilled(ImVec2(std::round(cx), std::round(a.y + h * 0.5f)), knob, ui::col(*value ? t.onAccent : t.muted), 16);
     endSettingsRow(row);
     return pressed;
 }
@@ -76,7 +76,7 @@ bool segmented(const char* id, int* value, const char* const labels[], int count
     ImGui::PushID(id);
     const ImVec2 start = ImGui::GetCursorScreenPos();
     for (int i = 0; i < count; ++i) {
-        ImGui::SetCursorScreenPos(ImVec2(start.x + i * (itemWidth + 4 * s), start.y));
+        ImGui::SetCursorScreenPos(ImVec2(std::round(start.x + i * (itemWidth + 4 * s)), start.y));
         ImGui::PushID(i);
         if (ui::button(labels[i], ui::Icon::None, *value == i ? ui::Appearance::Selected : ui::Appearance::Secondary, ImVec2(itemWidth, h)) && *value != i) {
             *value = i;
@@ -91,45 +91,59 @@ bool segmented(const char* id, int* value, const char* const labels[], int count
 float segmentedWidth(const char* const labels[], int count) {
     const float s = ui::scale();
     float item = 0;
-    for (int i = 0; i < count; ++i) item = std::max(item, ImGui::CalcTextSize(labels[i]).x + 28 * s);
+    ImFont* font = ui::medium();
+    for (int i = 0; i < count; ++i) item = std::max(item, std::round(font->CalcTextSizeA(font->FontSize, FLT_MAX, 0, labels[i]).x + 28 * s));
     return item;
 }
 
 void sectionTitle(const char* title) {
     const float s = ui::scale();
-    ImFont* font = ui::semiboldFont ? ui::semiboldFont : ImGui::GetFont();
-    const float size = ImGui::GetFontSize() * 1.15f;
+    ImFont* font = ui::title();
     const ImVec2 p = ImGui::GetCursorScreenPos();
-    ImGui::GetWindowDrawList()->AddText(font, size, p, ImGui::GetColorU32(ImGuiCol_Text), title);
-    ImGui::Dummy(ImVec2(1, size + 14 * s));
+    ImGui::GetWindowDrawList()->AddText(font, font->FontSize, ImVec2(std::round(p.x), std::round(p.y)), ui::col(ui::tok().text), title);
+    const float lineY = std::round(p.y + font->FontSize + 12 * s);
+    ImGui::GetWindowDrawList()->AddLine(ImVec2(p.x, lineY), ImVec2(p.x + ImGui::GetContentRegionAvail().x, lineY), ui::col(ui::tok().border));
+    ImGui::Dummy(ImVec2(1, font->FontSize + 13 * s));
 }
 
 void groupLabel(const char* title) {
     const float s = ui::scale();
-    ImGui::Dummy(ImVec2(1, 14 * s));
-    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-    ImGui::TextUnformatted(title);
-    ImGui::PopStyleColor();
+    ImGui::Dummy(ImVec2(1, 18 * s));
+    ui::sectionLabel(title);
     ImGui::Dummy(ImVec2(1, 2 * s));
 }
 }
 
 void App::renderSettingsPage() {
     const float s = ui::scale();
-    const float navWidth = std::round(220 * s);
+    const ui::Tokens& t = ui::tok();
+    const float navWidth = std::round(200 * s);
+    // One card: section list on the left, settings on the right.
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6 * s);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, t.surface);
+    ImGui::PushStyleColor(ImGuiCol_Border, t.border);
+    ImGui::BeginChild("##SettingsCard", ImVec2(0, 0), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar(2);
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     const float height = ImGui::GetContentRegionAvail().y;
 
     // Section list
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12 * s, 16 * s));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8 * s, 10 * s));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
     ImGui::BeginChild("##SettingsNav", ImVec2(navWidth, height), ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoScrollbar);
+    ImGui::PopStyleColor();
     ImGui::PopStyleVar();
     {
         ImDrawList* draw = ImGui::GetWindowDrawList();
         const ImVec2 wp = ImGui::GetWindowPos();
-        draw->AddLine(ImVec2(wp.x + navWidth - 1, wp.y), ImVec2(wp.x + navWidth - 1, wp.y + height), ImGui::GetColorU32(ImGuiCol_Border));
-        const float rowH = ui::controlHeight();
+        draw->AddLine(ImVec2(wp.x + navWidth - 1, wp.y), ImVec2(wp.x + navWidth - 1, wp.y + height), ui::col(t.border));
+        ui::sectionLabel("Settings");
+        ImGui::Dummy(ImVec2(1, 4 * s));
+        const float rowH = ui::controlHeight(30);
         const float w = ImGui::GetContentRegionAvail().x;
+        ImFont* font = ui::medium();
         for (int i = 0; i < IM_ARRAYSIZE(kSettingsSections); ++i) {
             const ImVec2 a = ImGui::GetCursorScreenPos();
             ImGui::PushID(i);
@@ -137,18 +151,22 @@ void App::renderSettingsPage() {
             ImGui::PopID();
             const bool hovered = ImGui::IsItemHovered();
             const bool selected = m_settingsSection == i;
+            if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
             if (selected || hovered)
-                draw->AddRectFilled(a, ImVec2(a.x + w, a.y + rowH), ImGui::GetColorU32(selected ? ImGuiCol_Header : ImGuiCol_ButtonHovered), 6 * s);
-            draw->AddText(ImVec2(a.x + 12 * s, std::round(a.y + (rowH - ImGui::GetTextLineHeight()) * 0.5f)),
-                ImGui::GetColorU32(selected || hovered ? ImGuiCol_Text : ImGuiCol_TextDisabled), kSettingsSections[i]);
+                draw->AddRectFilled(a, ImVec2(a.x + w, a.y + rowH), ui::col(selected ? ui::alpha(t.accent, 0.12f) : t.hover), 4 * s);
+            if (selected) draw->AddRectFilled(a, ImVec2(a.x + std::round(2 * s), a.y + rowH), ui::col(t.accent));
+            draw->AddText(font, font->FontSize, ImVec2(a.x + std::round(12 * s), std::round(a.y + (rowH - font->FontSize) * 0.5f)),
+                ui::col(selected ? t.text : hovered ? t.text : t.muted), kSettingsSections[i]);
             ImGui::Dummy(ImVec2(w, 2 * s));
         }
     }
     ImGui::EndChild();
 
     ImGui::SetCursorScreenPos(ImVec2(origin.x + navWidth, origin.y));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(32 * s, 24 * s));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(28 * s, 22 * s));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
     ImGui::BeginChild("##SettingsBody", ImVec2(0, height), ImGuiChildFlags_AlwaysUseWindowPadding);
+    ImGui::PopStyleColor();
     ImGui::PopStyleVar();
     if (m_settingsScrollToTop) { ImGui::SetScrollY(0); m_settingsScrollToTop = false; }
 
@@ -251,24 +269,13 @@ void App::renderSettingsPage() {
             endSettingsRow(row);
         };
         colorRow("##PrimaryAccent", "Accent color", m_theme.gradientPrimary);
-        colorRow("##SecondaryAccent", "Secondary accent", m_theme.gradientSecondary);
         {
-            const float w = 240 * s;
-            SettingsRow row = beginSettingsRow("Gradient intensity", nullptr, w);
-            placeControl(row, ImGui::GetFrameHeight());
-            int percent = (int)std::round(m_theme.gradientStrength * 100.0f);
-            ImGui::SetNextItemWidth(w);
-            if (ImGui::SliderInt("##Gradient", &percent, 0, 100, "%d%%")) { m_theme.gradientStrength = percent / 100.0f; themeChanged = true; }
-            if (ImGui::IsItemDeactivatedAfterEdit()) m_pendingScale = m_theme.userScale;
-            endSettingsRow(row);
-        }
-        {
-            const char* label = "Reset colors";
-            const float w = ImGui::CalcTextSize(label).x + 32 * s;
-            SettingsRow row = beginSettingsRow("Accent colors", "Restore the default accent and gradient", w);
+            const char* label = "Reset color";
+            const float w = std::round(ui::medium()->CalcTextSizeA(ui::medium()->FontSize, FLT_MAX, 0, label).x + 24 * s);
+            SettingsRow row = beginSettingsRow("Default accent", "Restore the amber accent", w);
             placeControl(row, h);
             if (ui::button(label, ui::Icon::None, ui::Appearance::Secondary, ImVec2(w, h))) {
-                m_theme.gradientPrimary = ImVec4(0.184f, 0.420f, 0.875f, 1.00f);
+                m_theme.gradientPrimary = AppTheme().gradientPrimary;
                 m_theme.gradientSecondary = ImVec4(0.48f, 0.26f, 0.92f, 1.00f);
                 m_theme.gradientStrength = 0.72f;
                 m_pendingScale = m_theme.userScale;
@@ -388,16 +395,18 @@ void App::renderSettingsPage() {
             {"Ctrl+L", "Edit folder path"}, {"Backspace", "Parent folder"}, {"Enter", "Open"}, {"Esc", "Close or clear selection"},
             {"F12", "Activity log"},
         };
+        ImFont* mono = ui::monoMedium();
         for (const auto& shortcut : shortcuts) {
-            const ImVec2 keySize = ImGui::CalcTextSize(shortcut.key);
-            const float capW = keySize.x + 16 * s;
+            const ImVec2 keySize = ui::textSize(mono, mono->FontSize, shortcut.key);
+            const float capW = std::round(keySize.x + 16 * s);
+            const float capH = std::round(mono->FontSize + 10 * s);
             SettingsRow row = beginSettingsRow(shortcut.label, nullptr, capW);
             ImDrawList* draw = ImGui::GetWindowDrawList();
-            const ImVec2 capMin(row.controlPos.x, std::round(row.controlPos.y + (row.height - keySize.y) * 0.5f - 4 * s));
-            const ImVec2 capMax(capMin.x + capW, capMin.y + keySize.y + 8 * s);
-            draw->AddRectFilled(capMin, capMax, ImGui::GetColorU32(ImGuiCol_Button), 4 * s);
-            draw->AddRect(capMin, capMax, ImGui::GetColorU32(ImGuiCol_Border), 4 * s);
-            draw->AddText(ImVec2(capMin.x + 8 * s, capMin.y + 4 * s), ImGui::GetColorU32(ImGuiCol_Text), shortcut.key);
+            const ImVec2 capMin(std::round(row.controlPos.x), std::round(row.controlPos.y + (row.height - capH) * 0.5f));
+            const ImVec2 capMax(capMin.x + capW, capMin.y + capH);
+            draw->AddRectFilled(capMin, capMax, ui::col(t.raised), 3 * s);
+            draw->AddRect(capMin, capMax, ui::col(t.borderStrong), 3 * s);
+            draw->AddText(mono, mono->FontSize, ImVec2(capMin.x + std::round(8 * s), std::round(capMin.y + (capH - mono->FontSize) * 0.5f)), ui::col(t.text2), shortcut.key);
             endSettingsRow(row);
         }
         break;
@@ -405,10 +414,11 @@ void App::renderSettingsPage() {
     default: {
         sectionTitle("About");
         auto info = [&](const char* title, const char* value) {
-            const float w = ImGui::CalcTextSize(value).x;
+            ImFont* mono = ui::mono();
+            const float w = std::round(ui::textSize(mono, mono->FontSize, value).x + 2);
             SettingsRow row = beginSettingsRow(title, nullptr, w);
-            ImGui::GetWindowDrawList()->AddText(ImVec2(row.controlPos.x, std::round(row.controlPos.y + (row.height - ImGui::GetTextLineHeight()) * 0.5f)),
-                ImGui::GetColorU32(ImGuiCol_TextDisabled), value);
+            ImGui::GetWindowDrawList()->AddText(mono, mono->FontSize, ImVec2(std::round(row.controlPos.x), std::round(row.controlPos.y + (row.height - mono->FontSize) * 0.5f)),
+                ui::col(t.muted), value);
             endSettingsRow(row);
         };
         info("Application", "Fast Enough? - Android File Explorer");
@@ -423,6 +433,7 @@ void App::renderSettingsPage() {
     ImGui::EndGroup();
     if (avail > maxWidth) ImGui::PopItemWidth();
     ImGui::EndChild();
+    ImGui::EndChild(); // settings card
 
     if (prefsChanged) {
         m_prefs.save();

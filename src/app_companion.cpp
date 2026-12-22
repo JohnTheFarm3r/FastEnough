@@ -176,10 +176,12 @@ bool App::renderConnectionModeSwitch(const std::string& deviceId, ImVec2 pos, Im
     const bool useIp = companion::usesIp(deviceId);
     const bool busy = m_connectionModeSwitching;
     const float half = size.x * 0.5f;
-    const float rounding = std::min(size.y * 0.5f, 8.0f);
+    const ui::Tokens& t = ui::tok();
+    const float rounding = 4 * ui::scale();
+    pos = ImVec2(std::round(pos.x), std::round(pos.y));
     ImDrawList* draw = ImGui::GetWindowDrawList();
-    draw->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y), ImGui::GetColorU32(ImGuiCol_FrameBg), rounding);
-    draw->AddRect(pos, ImVec2(pos.x + size.x, pos.y + size.y), ImGui::GetColorU32(ImGuiCol_Border), rounding);
+    draw->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y), ui::col(t.field), rounding);
+    draw->AddRect(pos, ImVec2(pos.x + size.x, pos.y + size.y), ui::col(t.borderStrong), rounding);
     bool changed = false;
     ImGui::PushID(deviceId.c_str());
     ImGui::BeginDisabled(busy);
@@ -197,13 +199,14 @@ bool App::renderConnectionModeSwitch(const std::string& deviceId, ImVec2 pos, Im
         if (hovered) ImGui::SetTooltip("%s", tips[option]);
         if (selected)
             draw->AddRectFilled(ImVec2(a.x + 2, a.y + 2), ImVec2(b.x - 2, b.y - 2),
-                ImGui::GetColorU32(ImGuiCol_ButtonActive), std::max(0.0f, rounding - 2));
+                ui::col(ui::alpha(t.accent, 0.16f)), std::max(0.0f, rounding - 1));
         else if (hovered)
             draw->AddRectFilled(ImVec2(a.x + 2, a.y + 2), ImVec2(b.x - 2, b.y - 2),
-                ImGui::GetColorU32(ImGuiCol_ButtonHovered), std::max(0.0f, rounding - 2));
-        ImVec2 text = ImGui::CalcTextSize(labels[option]);
-        draw->AddText(ImVec2(a.x + (half - text.x) * 0.5f, a.y + (size.y - text.y) * 0.5f),
-            ImGui::GetColorU32(selected ? ImGuiCol_Text : ImGuiCol_TextDisabled), labels[option]);
+                ui::col(t.hover), std::max(0.0f, rounding - 1));
+        ImFont* mono = ui::monoMedium();
+        ImVec2 text = ui::textSize(mono, mono->FontSize, labels[option]);
+        draw->AddText(mono, mono->FontSize, ImVec2(std::round(a.x + (half - text.x) * 0.5f), std::round(a.y + (size.y - mono->FontSize) * 0.5f)),
+            ui::col(selected ? t.accent : t.muted), labels[option]);
         if (clicked && !selected) {
             setCompanionConnectionMode(deviceId, option == 1);
             changed = true;
@@ -257,40 +260,47 @@ float App::renderCompanionSection(FilePanel& panel, ImVec2 origin, float width, 
     ui::PanelStyle theme(m_resolvedLightTheme);
     const float s = ui::scale();
     const float h = ui::controlHeight();
-    const float rowH = std::round(std::max(52 * s, ImGui::GetFontSize() * 2 + 18 * s));
+    const float rowH = std::round(std::max(54 * s, ImGui::GetFontSize() * 2 + 22 * s));
     auto devices = companion::devices();
     const int rows = std::max(1, (int)devices.size());
-    const float headerH = 56 * s;
-    const float height = headerH + rows * rowH + 8 * s;
+    const float headerH = std::round(44 * s);
+    const float emptyH = std::round(64 * s);
+    const float height = headerH + (devices.empty() ? emptyH : rows * rowH);
     ImDrawList* draw = ImGui::GetWindowDrawList();
     theme.card(ImVec2(origin.x, y), ImVec2(width, height), theme.blue);
-    ImFont* bold = ui::semiboldFont ? ui::semiboldFont : ImGui::GetFont();
-    draw->AddText(bold, ImGui::GetFontSize(), ImVec2(origin.x + 16 * s, std::round(y + (headerH - ImGui::GetTextLineHeight()) * 0.5f)),
-        theme.color(theme.text), "Companion app");
+    ui::drawCaption(ImVec2(origin.x + std::round(14 * s), std::round(y + (headerH - ui::caption()->FontSize) * 0.5f)), "Companion app", ui::col(ui::tok().text2), 0.08f);
     float ry = y + headerH;
     draw->AddLine(ImVec2(origin.x, ry), ImVec2(origin.x + width, ry), theme.color(theme.border));
-    const float x0 = origin.x + 16 * s, x1 = origin.x + width - 16 * s;
+    const float x0 = origin.x + std::round(14 * s), x1 = origin.x + width - std::round(10 * s);
+    ImFont* monoFont = ui::mono();
     if (devices.empty()) {
-        draw->AddText(ImVec2(x0 + 44 * s, std::round(ry + (rowH - ImGui::GetTextLineHeight()) * 0.5f)), theme.color(theme.muted), "No companion phones found");
+        const char* empty = "No companion phones found";
+        const float tw = ui::textSize(monoFont, monoFont->FontSize, empty).x;
+        draw->AddText(monoFont, monoFont->FontSize, ImVec2(std::round(origin.x + (width - tw) * 0.5f), std::round(ry + (emptyH - monoFont->FontSize) * 0.5f)),
+            theme.color(ui::tok().dim), empty);
     }
     std::string forgetId;
     for (int i = 0; i < (int)devices.size(); ++i) {
         const auto& device = devices[i];
         ImGui::PushID(device.id.c_str());
-        const float top = ry + i * rowH, cy = top + rowH * 0.5f;
-        if (i > 0) draw->AddLine(ImVec2(x0, top), ImVec2(x1, top), theme.color(theme.border));
-        theme.tile(ui::Icon::Phone, ImVec2(x0, std::round(cy - 16 * s)), 32 * s / theme.s, theme.blue);
+        const float top = ry + i * rowH, cy = std::round(top + rowH * 0.5f);
+        if (i > 0) draw->AddLine(ImVec2(origin.x, top), ImVec2(origin.x + width, top), theme.color(theme.border));
+        {
+            const float g = std::round(18 * s);
+            ui::icon(ui::Icon::Phone, ImVec2(x0, std::round(cy - g * 0.5f)), g, theme.color(theme.blue));
+        }
         const bool linked = !companion::linkedAdb(device.id).empty();
         const float switchW = linked ? 112 * s : 0.0f;
         const float forgetW = device.saved ? ImGui::CalcTextSize("Forget").x + 28 * s : 0.0f;
         const float openW = std::max(96 * s, ImGui::CalcTextSize("Connecting").x + 28 * s);
         float bx = x1 - forgetW - (device.saved ? 6 * s : 0) - openW - (linked ? switchW + 6 * s : 0);
-        const float textW = bx - 16 * s - (x0 + 44 * s);
-        const float line = ImGui::GetTextLineHeight();
-        ui::drawTextClipped(ImVec2(x0 + 44 * s, std::round(cy - line - 1 * s)), device.name.empty() ? "Android phone" : device.name, textW, theme.color(theme.text));
+        const float textX = x0 + std::round(30 * s);
+        const float textW = bx - 16 * s - textX;
+        ImFont* bold = ui::semibold();
+        ui::drawTextClipped(ImVec2(textX, std::round(cy - bold->FontSize - 2 * s)), device.name.empty() ? "Android phone" : device.name, textW, theme.color(theme.text), bold->FontSize, bold);
         const bool attention = device.online && (!device.paired || !device.storageGranted);
-        ui::drawTextClipped(ImVec2(x0 + 44 * s, std::round(cy + 1 * s)), companionStatus(device), textW,
-            theme.color(attention ? theme.gold : device.online ? theme.green : theme.muted));
+        ui::drawTextClipped(ImVec2(textX, std::round(cy + 2 * s)), companionStatus(device), textW,
+            theme.color(attention ? theme.gold : device.online ? theme.green : theme.muted), monoFont->FontSize, monoFont);
         if (linked) {
             renderConnectionModeSwitch(device.id, ImVec2(bx, std::round(cy - h * 0.5f)), ImVec2(switchW, h));
             bx += switchW + 6 * s;
@@ -308,7 +318,7 @@ float App::renderCompanionSection(FilePanel& panel, ImVec2 origin, float width, 
         ImGui::EndDisabled();
         if (device.saved) {
             ImGui::SetCursorScreenPos(ImVec2(bx + openW + 6 * s, std::round(cy - h * 0.5f)));
-            if (ui::button("Forget##ForgetCompanion", ui::Icon::None, ui::Appearance::Secondary, ImVec2(forgetW, h), "Pair again to reconnect"))
+            if (ui::button("Forget##ForgetCompanion", ui::Icon::None, ui::Appearance::Danger, ImVec2(forgetW, h), "Pair again to reconnect"))
                 forgetId = device.id;
         }
         ImGui::PopID();
@@ -317,6 +327,6 @@ float App::renderCompanionSection(FilePanel& panel, ImVec2 origin, float width, 
         companion::forget(forgetId);
         m_connectionFeedback = "Removed. Also remove this computer in the phone app.";
     }
-    return y + height + 16 * s;
+    return y + height + std::round(12 * s);
 }
 

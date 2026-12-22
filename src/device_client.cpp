@@ -1717,6 +1717,23 @@ bool DeviceClient::restoreAppBackup(const std::string& serial, const std::string
     return ok;
 }
 
+// Polls for the helper process instead of sleeping a fixed time after launching it.
+bool DeviceClient::waitForHelperProcess(const std::string& serial, std::string* pidOutput) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+    std::string out;
+    bool found = false;
+    for (;;) {
+        out = runAdbCommand("-s " + serial + " shell \"pidof afm-server 2>/dev/null\"", 5000);
+        found = !out.empty() && out.find_first_of("0123456789") != std::string::npos;
+        if (found || std::chrono::steady_clock::now() >= deadline) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    }
+    // Give the helper a moment to start listening after its process appears.
+    if (found) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    if (pidOutput) *pidOutput = out;
+    return found;
+}
+
 bool DeviceClient::startServer(const std::string& serial, bool preferAdbForward, bool useRoot) {
     std::lock_guard<std::mutex> serverLk(m_serverMutex);
     m_startServerActive = true;
@@ -1735,6 +1752,20 @@ bool DeviceClient::startServer(const std::string& serial, bool preferAdbForward,
     }
     if (m_connected && m_serial == serial && useRoot)
         LOG_INFO("Server", "Existing helper is not verified as root, replacing it");
+    // A transport that ADB reports as offline (a phone rebooting, a dropped WiFi link)
+    // fails every step below, so stop here instead of running the whole sequence.
+    {
+        auto state = runAdbCommandResult("-s " + serial + " get-state", 3000);
+        std::string value = state.standardOutput;
+        while (!value.empty() && (value.back() == '\r' || value.back() == '\n' || value.back() == ' ')) value.pop_back();
+        if (state.cancelled) return false;
+        if (value != "device") {
+            m_lastError = "Device " + serial + " is not ready (" + (value.empty() ? std::string("no response") : value) + ")";
+            LOG_WARN("Server", m_lastError);
+            m_statusText = "Waiting for device...";
+            return false;
+        }
+    }
     if (useRoot && !isRootAvailable(serial)) {
         m_lastError = "Root access is not available or was denied. Check that this device is rooted and grant root access to ADB in Magisk or KernelSU.";
         LOG_ERROR("Server", m_lastError);
@@ -1779,7 +1810,7 @@ bool DeviceClient::startServer(const std::string& serial, bool preferAdbForward,
             auto launch = runAdbCommandResult("-s " + serial + " shell \"" + launchInner + "\"", 5000);
             if (launch.cancelled) return false;
             if (!launch.succeeded()) LOG_WARN("Server", "Helper launch: " + launch.diagnostics());
-            std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+            waitForHelperProcess(serial);
             LOG_INFO("Server", "Fresh server started after reconnect");
         }
     }
@@ -1787,7 +1818,8 @@ bool DeviceClient::startServer(const std::string& serial, bool preferAdbForward,
     // 1. Try connecting to an already-running server. Root mode skips this so
     // we do not accidentally attach to an old shell-user helper.
     m_statusText = "Checking for existing server...";
-    std::string deviceIp = detectDeviceIp(serial);
+    // The tethering address is only used for Direct TCP, so skip the lookup when ADB Forward is preferred.
+    std::string deviceIp = preferAdbForward ? std::string() : detectDeviceIp(serial);
     LOG_INFO("Server", "detectDeviceIp -> '" + deviceIp + "'");
     if (deviceIp.empty() && !savedIp.empty()) { deviceIp = savedIp; LOG_INFO("Server", "Using savedIp: " + savedIp); }
     if (m_useRoot || changingPrivilege) {
@@ -1853,7 +1885,7 @@ bool DeviceClient::startServer(const std::string& serial, bool preferAdbForward,
     // Kill any prior server, whether it was started as shell or root.
     stopDeviceServerProcesses(serial);
     runAdbCommand("-s " + serial + " shell rm -f /data/local/tmp/afm-server.log");
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
 
     // Bound the launcher separately from the helper readiness checks.
     std::string launchInner = serverLaunchCommand(launchPort, m_useRoot);
@@ -1861,11 +1893,9 @@ bool DeviceClient::startServer(const std::string& serial, bool preferAdbForward,
     if (launch.cancelled) return false;
     if (!launch.succeeded()) LOG_WARN("Server", "Helper launch: " + launch.diagnostics());
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-
     // Verify server is actually running on the device
-    std::string psCheck = runAdbCommand("-s " + serial + " shell \"pidof afm-server 2>/dev/null\"");
-    bool serverPidFound = !psCheck.empty() && psCheck.find_first_of("0123456789") != std::string::npos;
+    std::string psCheck;
+    bool serverPidFound = waitForHelperProcess(serial, &psCheck);
     LOG_INFO("Server", "pidof afm-server: '" + psCheck + "' -> " + std::string(serverPidFound ? "FOUND" : "NOT FOUND"));
     if (!serverPidFound) {
         std::string startupLog = sanitizeAdbOutput(runAdbCommand("-s " + serial + " shell \"cat /data/local/tmp/afm-server.log 2>/dev/null\""));
@@ -1879,7 +1909,7 @@ bool DeviceClient::startServer(const std::string& serial, bool preferAdbForward,
     }
 
     // 3. Try direct TCP — use savedIp if detectDeviceIp fails (ADB may be flaky after tethering)
-    std::string retryIp = detectDeviceIp(serial);
+    std::string retryIp = preferAdbForward ? std::string() : detectDeviceIp(serial);
     LOG_INFO("Server", "Step 4: retryIp='" + retryIp + "' savedIp='" + savedIp + "' deviceIp='" + deviceIp + "'");
     if (retryIp.empty()) retryIp = savedIp;
     if (retryIp.empty()) retryIp = deviceIp;
@@ -1933,9 +1963,9 @@ bool DeviceClient::startServer(const std::string& serial, bool preferAdbForward,
     runAdbCommand("-s " + serial + " forward tcp:" + std::to_string(m_localPort) +
                   " tcp:" + std::to_string(launchPort));
 
-    for (int attempt = 0; attempt < 5; attempt++) {
-        LOG_DEBUG("Server", "ADB Forward attempt " + std::to_string(attempt+1) + "/5");
-        m_statusText = "ADB Forward attempt " + std::to_string(attempt + 1) + "/5...";
+    for (int attempt = 0; attempt < 12; attempt++) {
+        LOG_DEBUG("Server", "ADB Forward attempt " + std::to_string(attempt+1) + "/12");
+        m_statusText = "ADB Forward attempt " + std::to_string(attempt + 1) + "/12...";
         if (connectTcp("127.0.0.1", m_localPort) && verifyConnection()) {
             LOG_INFO("Server", "Connected via ADB Forward on attempt " + std::to_string(attempt+1));
             m_directConnection = false;
@@ -1944,7 +1974,7 @@ bool DeviceClient::startServer(const std::string& serial, bool preferAdbForward,
             return true;
         }
         disconnectTcp();
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
 
     m_lastError = "Failed to connect to server after all attempts";
@@ -2269,6 +2299,34 @@ bool DeviceClient::connectParallelFrom(const DeviceClient& source) {
         return false;
     }
     return true;
+}
+
+bool DeviceClient::reconnectToRunningServer() {
+    if (m_connected) return true;
+    std::string host, bindIp;
+    int port = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_profileMutex);
+        host = m_connectionProfile.host;
+        bindIp = m_connectionProfile.bindIp;
+        port = m_connectionProfile.port;
+    }
+    if (host.empty() || port <= 0) return false;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (attempt) std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        if (!connectTcp(host, port, bindIp)) continue;
+        if (verifyConnection()) {
+            LOG_INFO("TCP", "Reconnected to running server after cancel");
+            return true;
+        }
+        std::scoped_lock lock(m_mutex, m_ctlMutex);
+        if (m_socket != (uintptr_t)INVALID_SOCKET) {
+            closesocket((SOCKET)m_socket);
+            m_socket = (uintptr_t)INVALID_SOCKET;
+        }
+        m_connected = false;
+    }
+    return false;
 }
 
 // Static send/recv helpers operating on an arbitrary socket.

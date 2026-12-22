@@ -34,13 +34,14 @@ inline float transferCardHeight(const TransferCardModel& model, float width) {
         (hasControls && transferCardCompact(width) ? controlHeight(36)+10*s : 0);
 }
 
-inline ImVec4 transferToneColor(TransferTone tone, bool light) {
+inline ImVec4 transferToneColor(TransferTone tone, bool) {
+    const Tokens& t = tok();
     switch (tone) {
-    case TransferTone::Attention: return light ? ImVec4(0.60f,0.33f,0.02f,1) : ImVec4(1,0.73f,0.29f,1);
-    case TransferTone::Success: return light ? ImVec4(0.08f,0.43f,0.29f,1) : ImVec4(0.32f,0.87f,0.64f,1);
-    case TransferTone::Error: return light ? ImVec4(0.73f,0.17f,0.21f,1) : ImVec4(1,0.48f,0.49f,1);
-    case TransferTone::Neutral: return light ? ImVec4(0.35f,0.41f,0.50f,1) : ImVec4(0.68f,0.74f,0.84f,1);
-    default: return light ? ImVec4(0.13f,0.37f,0.79f,1) : ImVec4(0.39f,0.65f,1,1);
+    case TransferTone::Attention: return t.gold;
+    case TransferTone::Success: return t.green;
+    case TransferTone::Error: return t.red;
+    case TransferTone::Neutral: return t.muted;
+    default: return t.accent;
     }
 }
 
@@ -50,17 +51,17 @@ inline TransferCardAction transferCard(const TransferCardModel& model, float wid
     const float height = transferCardHeight(model, width);
     const bool compact = transferCardCompact(width);
     const auto& style = ImGui::GetStyle();
-    const bool light = style.Colors[ImGuiCol_WindowBg].x > 0.5f;
+    const bool light = tok().light; (void)style;
     const ImVec4 accent = transferToneColor(model.tone, light);
-    const ImVec4 surface = light ? ImVec4(0.96f,0.98f,1,1) : ImVec4(0.066f,0.093f,0.14f,1);
-    const ImU32 ink = ImGui::GetColorU32(light ? ImVec4(0.10f,0.16f,0.25f,1) : ImVec4(0.94f,0.96f,1,1));
-    const ImU32 secondary = ImGui::GetColorU32(light ? ImVec4(0.34f,0.40f,0.49f,1) : ImVec4(0.64f,0.72f,0.83f,1));
+    const ImVec4 surface = tok().surface;
+    const ImU32 ink = ImGui::GetColorU32(tok().text);
+    const ImU32 secondary = ImGui::GetColorU32(tok().muted);
     const ImU32 accentInk = ImGui::GetColorU32(accent);
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(p,p));
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 12*s);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6*s);
     ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1*s);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 7*s);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 4*s);
     ImGui::PushStyleColor(ImGuiCol_ChildBg, surface);
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(accent.x,accent.y,accent.z,light?0.26f:0.32f));
     ImGui::BeginChild("##TransferCard", ImVec2(width,height), ImGuiChildFlags_Borders,
@@ -138,7 +139,7 @@ inline TransferCardAction transferCard(const TransferCardModel& model, float wid
     const float trackY = bodyY+bodyH+10*s;
     const float trackH = 12*s;
     draw->AddRectFilled(ImVec2(left,trackY),ImVec2(right,trackY+trackH),
-        ImGui::GetColorU32(light?ImVec4(0.85f,0.89f,0.94f,1):ImVec4(0.13f,0.18f,0.25f,1)),6*s);
+        ImGui::GetColorU32(tok().border),2*s);
     const float fraction = std::clamp(model.progress,0.0f,1.0f);
     if (model.indeterminate) {
         const float length = contentWidth*0.18f;

@@ -110,17 +110,18 @@ void App::renderWifiWizard() {
     auto* viewport = ImGui::GetMainViewport();
     ImGui::OpenPopup("WiFi Setup Wizard");
     ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Appearing, ImVec2(.5f, .5f));
-    ImGui::SetNextWindowSize(ImVec2(std::min(600 * s, viewport->WorkSize.x - 32 * s),
-        std::min(650 * s, viewport->WorkSize.y - 40 * s)));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24 * s, 24 * s));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 12 * s);
+    ImGui::SetNextWindowSize(ImVec2(std::round(std::min(580 * ui::scale(), viewport->WorkSize.x - 32 * ui::scale())),
+        std::round(std::min(600 * ui::scale(), viewport->WorkSize.y - 40 * ui::scale()))));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20 * ui::scale(), 18 * ui::scale()));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8 * s);
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8 * s, 10 * s));
     ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0);
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, theme.surface);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ui::tok().surface);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_Text, theme.text);
     ImGui::PushStyleColor(ImGuiCol_TextDisabled, theme.muted);
-    ImGui::PushStyleColor(ImGuiCol_Border, theme.border);
+    ImGui::PushStyleColor(ImGuiCol_Border, ui::tok().borderStrong);
     if (ImGui::BeginPopupModal("WiFi Setup Wizard", nullptr,
         ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar)) {
         const int step = m_wizardStep;
@@ -133,46 +134,49 @@ void App::renderWifiWizard() {
             if (m_wizardSucceeded) m_wifiBannerDismissed = true;
             ImGui::CloseCurrentPopup();
         };
-        theme.tile(ui::Icon::Wifi, origin, 46, theme.green);
-        theme.label(ImVec2(origin.x + 64 * s, origin.y - s), "WiFi Setup Wizard", width - 104 * s, theme.text, 24, true);
-        theme.label(ImVec2(origin.x + 64 * s, origin.y + 30 * s), "Connect your phone wirelessly", width - 104 * s, theme.muted, 13);
-        if (theme.button("##CloseWifiWizard", "", ui::Icon::Close,
-            ImVec2(origin.x + width - 32 * s, origin.y), ImVec2(32 * s, 32 * s), theme.muted)) close();
+        const ui::Tokens& t = ui::tok();
+        const float sc = ui::scale();
+        theme.tile(ui::Icon::Wifi, origin, 36, theme.green);
+        ImFont* titleFont = ui::title();
+        const float headerTextX = origin.x + std::round(48 * sc);
+        ui::drawTextClipped(ImVec2(headerTextX, origin.y), "WiFi setup wizard", width - 96 * sc, theme.color(theme.text), titleFont->FontSize, titleFont);
+        ui::drawTextClipped(ImVec2(headerTextX, origin.y + titleFont->FontSize + 4 * sc), "Connect your phone wirelessly", width - 96 * sc, theme.color(theme.muted));
+        ImGui::SetCursorScreenPos(ImVec2(origin.x + width - 28 * sc, origin.y));
+        if (ui::button("##CloseWifiWizard", ui::Icon::Close, ui::Appearance::Quiet, ImVec2(28 * sc, 28 * sc))) close();
         ui::tooltip(step == 2 ? "Close this window. Setup will continue in the background." : "Close setup wizard");
         if (ImGui::IsKeyPressed(ImGuiKey_Escape)) close();
 
+        // Step strip: numbered tabs with an accent underline on the current step.
         const char* steps[] = { "Choose device", "Check WiFi", "Connect" };
-        float stepWidth = (width - 16 * s) / 3;
+        const float stripY = origin.y + std::round(54 * sc);
+        const float stripH = std::round(36 * sc);
+        float stepWidth = std::round(width / 3);
+        auto* stepDraw = ImGui::GetWindowDrawList();
+        stepDraw->AddLine(ImVec2(origin.x, stripY + stripH - 1), ImVec2(origin.x + width, stripY + stripH - 1), theme.color(t.border));
         for (int i = 0; i < 3; ++i) {
             bool complete = step > i && (i < 2 || m_wizardSucceeded);
             bool active = std::min(step, 2) == i;
-            ImVec2 p(origin.x + i * (stepWidth + 8 * s), origin.y + 70 * s);
-            const ImVec4 accent = ImGui::GetStyleColorVec4(ImGuiCol_CheckMark);
-            ImVec4 activeFill = accent; activeFill.w = 0.12f;
-            ImVec4 activeEdge = accent; activeEdge.w = 0.65f;
-            theme.box(p, ImVec2(stepWidth, 42 * s), active ? activeFill : theme.background,
-                active ? activeFill : theme.background, active ? activeEdge : theme.border, 9);
-            auto* stepDraw = ImGui::GetWindowDrawList();
-            ImFont* stepFont = ui::semiboldFont ? ui::semiboldFont : ImGui::GetFont();
-            const float labelWidth = stepFont->CalcTextSizeA(13 * s, FLT_MAX, 0, steps[i]).x;
-            const float dot = 22 * s;
-            const float groupWidth = dot + 10 * s + labelWidth;
-            const float startX = p.x + std::max(8 * s, (stepWidth - groupWidth) * 0.5f);
-            const ImVec2 dotCenter(startX + dot * 0.5f, p.y + 21 * s);
-            ImVec4 dotFill = complete ? theme.green : active ? accent : theme.raised;
-            if (complete) dotFill.w = 0.20f;
-            stepDraw->AddCircleFilled(dotCenter, dot * 0.5f, theme.color(dotFill));
+            const float x = origin.x + i * stepWidth;
+            ImFont* mono = ui::monoMedium();
+            ImFont* labelFont = ui::medium();
+            const char number[] = { '0', static_cast<char>('1' + i), '\0' };
+            const float numW = ui::textSize(mono, mono->FontSize, number).x;
+            const float labelW = ui::textSize(labelFont, labelFont->FontSize, steps[i]).x;
+            const float group = (complete ? std::round(13 * sc) : numW) + std::round(8 * sc) + labelW;
+            float gx = std::round(x + std::max(4 * sc, (stepWidth - group) * 0.5f));
+            const float cy = std::round(stripY + (stripH - 1) * 0.5f);
             if (complete) {
-                ui::icon(ui::Icon::Check, ImVec2(dotCenter.x - 7 * s, dotCenter.y - 7 * s), 14 * s, theme.color(theme.green));
+                const float g = std::round(13 * sc);
+                ui::icon(ui::Icon::Check, ImVec2(gx, std::round(cy - g * 0.5f)), g, theme.color(theme.green));
+                gx += g;
             } else {
-                const std::string number = std::to_string(i + 1);
-                const ImVec2 numberSize = stepFont->CalcTextSizeA(12 * s, FLT_MAX, 0, number.c_str());
-                stepDraw->AddText(stepFont, 12 * s, ImVec2(dotCenter.x - numberSize.x * 0.5f, dotCenter.y - numberSize.y * 0.5f),
-                    active ? (ui::brightness(accent) > 0.55f ? IM_COL32(10, 15, 24, 255) : IM_COL32(255, 255, 255, 255)) : theme.color(theme.muted),
-                    number.c_str());
+                stepDraw->AddText(mono, mono->FontSize, ImVec2(gx, std::round(cy - mono->FontSize * 0.5f)), theme.color(active ? t.accent : t.dim), number);
+                gx += numW;
             }
-            theme.label(ImVec2(startX + dot + 10 * s, p.y + (42 * s - 13 * s) * 0.5f - 1 * s), steps[i],
-                stepWidth - (startX - p.x) - dot - 14 * s, active ? theme.text : theme.muted, 13, active);
+            gx += std::round(8 * sc);
+            ui::drawTextClipped(ImVec2(gx, std::round(cy - labelFont->FontSize * 0.5f)), steps[i], x + stepWidth - gx - 4 * sc,
+                theme.color(active ? t.text : complete ? t.text2 : t.muted), labelFont->FontSize, labelFont);
+            if (active) stepDraw->AddRectFilled(ImVec2(x, stripY + stripH - std::round(2 * sc)), ImVec2(x + stepWidth, stripY + stripH), theme.color(t.accent));
         }
 
         std::vector<DeviceInfo> snapshot;
@@ -207,8 +211,8 @@ void App::renderWifiWizard() {
             }
         }
 
-        ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + 132 * s));
-        float bodyHeight = std::max(80 * s, ImGui::GetContentRegionAvail().y - 66 * s);
+        ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + std::round(108 * sc)));
+        float bodyHeight = std::max(80 * s, ImGui::GetContentRegionAvail().y - std::round(60 * sc));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
         ImGui::BeginChild("##WifiWizardBody", ImVec2(0, bodyHeight));
         ImGui::PopStyleVar();
@@ -220,8 +224,9 @@ void App::renderWifiWizard() {
         };
         auto heading = [&](const char* title, const char* subtitle) {
             ImVec2 p = ImGui::GetCursorScreenPos();
-            theme.label(p, title, bodyWidth, theme.text, 18, true);
-            ImGui::Dummy(ImVec2(bodyWidth, 20 * s));
+            ImFont* f = ui::title();
+            ui::drawTextClipped(p, title, bodyWidth, theme.color(theme.text), f->FontSize, f);
+            ImGui::Dummy(ImVec2(bodyWidth, f->FontSize + 2 * sc));
             paragraph(subtitle, theme.muted);
             ImGui::Spacing();
         };
@@ -229,49 +234,65 @@ void App::renderWifiWizard() {
             ImGui::PushID(serial.c_str());
             ImVec2 p = ImGui::GetCursorScreenPos();
             bool selected = serial == m_wizardSerial;
+            const float cardH = std::round(60 * sc);
+            bool hovered = false;
             if (interactive) {
-                if (theme.button("##WizardDevice", "", ui::Icon::None, p, ImVec2(bodyWidth, 66 * s), theme.blue)) {
+                ImGui::SetCursorScreenPos(p);
+                if (ImGui::InvisibleButton("##WizardDevice", ImVec2(bodyWidth, cardH))) {
                     m_wizardSerial = serial;
                     selected = selectionAvailable = true;
                 }
+                hovered = ImGui::IsItemHovered();
+                if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                 ui::tooltip((displayName(serial) + "\n" + serial).c_str());
-                if (selected) theme.box(p, ImVec2(bodyWidth, 66 * s), theme.raised, theme.background, theme.blue, 7);
-            } else theme.box(p, ImVec2(bodyWidth, 66 * s), theme.raised, theme.background, theme.border, 7);
-            theme.tile(ui::Icon::Phone, ImVec2(p.x + 12 * s, p.y + 13 * s), 40, ImGui::GetStyleColorVec4(ImGuiCol_CheckMark));
-            theme.label(ImVec2(p.x + 66 * s, p.y + 13 * s), displayName(serial), bodyWidth - 172 * s, theme.text, 15, true);
-            theme.label(ImVec2(p.x + 66 * s, p.y + 39 * s), serial, bodyWidth - 172 * s, theme.muted, 13);
+            }
+            {
+                auto* draw = ImGui::GetWindowDrawList();
+                const ImVec2 a(std::round(p.x), std::round(p.y)), b(std::round(p.x + bodyWidth), std::round(p.y + cardH));
+                draw->AddRectFilled(a, b, theme.color(selected && interactive ? ui::alpha(t.accent, 0.08f) : hovered ? t.hover : t.raised), 6 * sc);
+                draw->AddRect(a, b, theme.color(selected && interactive ? ui::alpha(t.accent, 0.6f) : t.borderStrong), 6 * sc);
+            }
+            {
+                const float g = std::round(20 * sc);
+                ui::icon(ui::Icon::Phone, ImVec2(p.x + 16 * sc, std::round(p.y + (cardH - g) * 0.5f)), g, theme.color(t.accent));
+            }
+            ImFont* bold = ui::semibold();
+            ImFont* mono = ui::mono();
+            ui::drawTextClipped(ImVec2(p.x + 50 * sc, std::round(p.y + cardH * 0.5f - bold->FontSize - 2 * sc)), displayName(serial), bodyWidth - 180 * sc, theme.color(theme.text), bold->FontSize, bold);
+            ui::drawTextClipped(ImVec2(p.x + 50 * sc, std::round(p.y + cardH * 0.5f + 2 * sc)), serial, bodyWidth - 180 * sc, theme.color(theme.muted), mono->FontSize, mono);
             auto transport = transports.find(deviceIdentity(serial));
             const bool both = transport != transports.end() && transport->second.both();
             bool wifi = both || isWirelessAdbSerial(serial);
             auto ink = wifi ? theme.green : theme.blue;
             const char* badgeLabel = both ? "USB + WiFi" : wifi ? "WiFi" : "USB";
             const ImVec2 badgeSize = theme.pillSize(badgeLabel);
-            ImVec2 badge(p.x + bodyWidth - (interactive ? 44 * s : 16 * s) - badgeSize.x, p.y + (66 * s - badgeSize.y) * 0.5f);
+            ImVec2 badge(p.x + bodyWidth - (interactive ? 44 * sc : 16 * sc) - badgeSize.x, std::round(p.y + (cardH - badgeSize.y) * 0.5f));
             theme.pill(badge, badgeSize, wifi ? ui::Icon::Wifi : ui::Icon::Usb, badgeLabel, ink);
             if (interactive) {
-                ImVec2 center(p.x + bodyWidth - 22 * s, p.y + 33 * s);
-                const ImVec4 accent = ImGui::GetStyleColorVec4(ImGuiCol_CheckMark);
-                ImGui::GetWindowDrawList()->AddCircle(center, 9 * s, theme.color(selected ? accent : theme.border), 24, 1.5f * s);
-                if (selected) ImGui::GetWindowDrawList()->AddCircleFilled(center, 5 * s, theme.color(accent));
+                ImVec2 center(std::round(p.x + bodyWidth - 22 * sc), std::round(p.y + cardH * 0.5f));
+                ImGui::GetWindowDrawList()->AddCircle(center, 8 * sc, theme.color(selected ? t.accent : t.borderStrong), 24, 1.5f * sc);
+                if (selected) ImGui::GetWindowDrawList()->AddCircleFilled(center, 4 * sc, theme.color(t.accent), 16);
             }
             ImGui::SetCursorScreenPos(p);
-            ImGui::Dummy(ImVec2(bodyWidth, 66 * s));
+            ImGui::Dummy(ImVec2(bodyWidth, cardH));
             ImGui::PopID();
         };
         auto statusCard = [&](ui::Icon icon, const char* title, const std::string& detail, ImVec4 ink, bool animated) {
             ImVec2 p = ImGui::GetCursorScreenPos();
             float detailWidth = std::max(60 * s, bodyWidth - 80 * s);
             float detailHeight = ImGui::CalcTextSize(detail.c_str(), nullptr, false, detailWidth).y;
-            float height = std::max(92 * s, detailHeight + 56 * s);
-            theme.box(p, ImVec2(bodyWidth, height), theme.raised, theme.background, theme.border, 9);
+            float height = std::round(std::max(80 * s, detailHeight + 50 * s));
+            theme.box(p, ImVec2(bodyWidth, height), t.raised, t.raised, t.borderStrong, 6);
+            ImGui::GetWindowDrawList()->AddRectFilled(p, ImVec2(p.x + std::round(2 * sc), p.y + height), theme.color(ink));
             if (animated) {
                 float angle = (float)ImGui::GetTime() * 4;
                 auto* draw = ImGui::GetWindowDrawList();
-                draw->PathArcTo(ImVec2(p.x + 32 * s, p.y + 33 * s), 12 * s, angle, angle + 4.6f, 24);
-                draw->PathStroke(theme.color(ink), 0, 2 * s);
-            } else ui::icon(icon, ImVec2(p.x + 18 * s, p.y + 19 * s), 28 * s, theme.color(ink));
-            theme.label(ImVec2(p.x + 64 * s, p.y + 18 * s), title, detailWidth, ink, 16, true);
-            ImGui::GetWindowDrawList()->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(p.x + 64 * s, p.y + 46 * s),
+                draw->PathArcTo(ImVec2(p.x + 30 * sc, p.y + 30 * sc), 10 * sc, angle, angle + 4.6f, 24);
+                draw->PathStroke(theme.color(ink), 0, 2 * sc);
+            } else ui::icon(icon, ImVec2(p.x + 19 * sc, p.y + 19 * sc), std::round(22 * sc), theme.color(ink));
+            ImFont* bold = ui::semibold();
+            ui::drawTextClipped(ImVec2(p.x + 56 * sc, p.y + 16 * sc), title, detailWidth, theme.color(ink), bold->FontSize, bold);
+            ImGui::GetWindowDrawList()->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(p.x + 56 * sc, p.y + 16 * sc + bold->FontSize + 6 * sc),
                 theme.color(theme.muted), detail.c_str(), nullptr, detailWidth);
             ImGui::Dummy(ImVec2(bodyWidth, height));
         };
@@ -324,12 +345,13 @@ void App::renderWifiWizard() {
         }
         ImGui::EndChild();
 
-        ImVec2 footer(origin.x, ImGui::GetWindowPos().y + ImGui::GetWindowHeight() - 64 * s);
-        ImGui::GetWindowDrawList()->AddLine(ImVec2(footer.x, footer.y - 16 * s), ImVec2(footer.x + width, footer.y - 16 * s), theme.color(theme.border), s);
+        const float footerButtonH = ui::footerButtonHeight();
+        ImVec2 footer(origin.x, std::round(ImGui::GetWindowPos().y + ImGui::GetWindowHeight() - ImGui::GetStyle().WindowPadding.y - footerButtonH));
+        ImGui::GetWindowDrawList()->AddLine(ImVec2(ImGui::GetWindowPos().x, footer.y - 14 * sc), ImVec2(ImGui::GetWindowPos().x + ImGui::GetWindowWidth(), footer.y - 14 * sc), theme.color(theme.border));
         bool back = step == 1 || (step == 3 && !m_wizardSucceeded);
         ImGui::SetCursorScreenPos(footer);
         if (ui::button(back ? "Back##WizardBack" : step == 0 ? "Cancel##WizardBack" : "Close##WizardBack",
-                back ? ui::Icon::Back : ui::Icon::None, ui::Appearance::Secondary, ImVec2(110 * s, 40 * s))) {
+                back ? ui::Icon::Back : ui::Icon::None, ui::Appearance::Secondary, ImVec2(std::round(100 * sc), footerButtonH))) {
             if (back) { ++m_wizardProbeGeneration; m_wizardProbeBusy = false; m_wizardStep = 0; }
             else close();
         }
@@ -337,10 +359,11 @@ void App::renderWifiWizard() {
             step == 2 ? "Setting up..." : m_wizardSucceeded ? "Done" : "Try again";
         bool disabled = (step == 0 && !selectionAvailable) || (step == 1 && m_wizardProbeBusy) || step == 2;
         ImGui::BeginDisabled(disabled);
-        ImGui::SetCursorScreenPos(ImVec2(footer.x + width - 160 * s, footer.y));
+        const float nextW = std::round(150 * sc);
+        ImGui::SetCursorScreenPos(ImVec2(footer.x + width - nextW, footer.y));
         if (ui::button((std::string(action) + "##WizardNext").c_str(),
                 step == 0 ? ui::Icon::Forward : step == 3 && m_wizardSucceeded ? ui::Icon::Check : ui::Icon::Wifi,
-                ui::Appearance::Primary, ImVec2(160 * s, 40 * s))) {
+                ui::Appearance::Primary, ImVec2(nextW, footerButtonH))) {
             if (step == 0 || (step == 3 && !m_wizardSucceeded)) { m_wizardStep = 1; requestWizardWifiProbe(); }
             else if (step == 1) { if (m_wizardWifiIp.empty()) requestWizardWifiProbe(); else startWizardWifiSetup(); }
             else if (step == 3) close();
@@ -349,62 +372,80 @@ void App::renderWifiWizard() {
         ImGui::EndPopup();
     }
     ImGui::PopStyleColor(5);
-    ImGui::PopStyleVar(4);
+    ImGui::PopStyleVar(5);
 }
 
 namespace {
-// Flat section card with a title row; returns the y where rows start.
+constexpr float kSectionHeaderH = 44.0f;
+constexpr float kColumnsH = 28.0f;
+
+// Flat section card with an uppercase caption, optional mono count badge; returns the y where rows start.
 float deviceSectionHeader(const ui::PanelStyle& theme, ImVec2 p, float width, float height, const char* title, const std::string& detail) {
     const float s = ui::scale();
+    const ui::Tokens& t = ui::tok();
     theme.card(p, ImVec2(width, height), theme.blue);
-    ImFont* bold = ui::semiboldFont ? ui::semiboldFont : ImGui::GetFont();
-    const float headerH = 56 * s;
-    const float textY = std::round(p.y + (headerH - ImGui::GetTextLineHeight()) * 0.5f);
-    ImGui::GetWindowDrawList()->AddText(bold, ImGui::GetFontSize(), ImVec2(p.x + 16 * s, textY), theme.color(theme.text), title);
+    const float headerH = std::round(kSectionHeaderH * s);
+    const float centerY = std::round(p.y + headerH * 0.5f);
+    const float x = p.x + std::round(14 * s);
+    const float titleW = ui::drawCaption(ImVec2(x, std::round(centerY - ui::caption()->FontSize * 0.5f)), title, ui::col(t.text2), 0.08f);
     if (!detail.empty()) {
-        const float titleW = bold->CalcTextSizeA(ImGui::GetFontSize(), FLT_MAX, 0, title).x;
-        ImGui::GetWindowDrawList()->AddText(ImVec2(p.x + 16 * s + titleW + 10 * s, textY), theme.color(theme.muted), detail.c_str());
+        const ImVec2 size = ui::badgeSize(detail.c_str());
+        ui::drawBadge(ImVec2(x + titleW + std::round(8 * s), std::round(centerY - size.y * 0.5f)), detail.c_str(), t.muted,
+            t.light ? ui::alpha(t.text, 0.06f) : ui::hex(0x22201D));
     }
     return p.y + headerH;
 }
 
-void deviceRowDivider(const ui::PanelStyle& theme, float x0, float x1, float y) {
-    ImGui::GetWindowDrawList()->AddLine(ImVec2(x0, y), ImVec2(x1, y), theme.color(theme.border));
+// Right edge of a section header's title and count badge, so header controls never overlap them.
+float deviceSectionTitleEnd(float x, const char* title, const std::string& detail) {
+    const float s = ui::scale();
+    float end = x + std::round(14 * s) + ui::captionWidth(title);
+    if (!detail.empty()) end += std::round(8 * s) + ui::badgeSize(detail.c_str()).x;
+    return end + std::round(12 * s);
 }
 
-void badge(const ui::PanelStyle& theme, ImVec2 p, const char* text, ImVec4 ink) {
-    const float s = ui::scale();
-    const ImVec2 size = ImGui::CalcTextSize(text);
-    const float h = std::round(size.y + 8 * s);
-    ImVec4 fill = ink; fill.w = 0.14f;
-    auto* draw = ImGui::GetWindowDrawList();
-    draw->AddRectFilled(ImVec2(p.x, p.y - h * 0.5f), ImVec2(p.x + size.x + 16 * s, p.y + h * 0.5f), theme.color(fill), 4 * s);
-    draw->AddText(ImVec2(p.x + 8 * s, std::round(p.y - size.y * 0.5f)), theme.color(ink), text);
+void deviceRowDivider(const ui::PanelStyle& theme, float x0, float x1, float y) {
+    ImGui::GetWindowDrawList()->AddLine(ImVec2(x0, std::round(y)), ImVec2(x1, std::round(y)), theme.color(ui::tok().border));
+}
+
+void columnCaption(float x, float y, float h, const char* text) {
+    ui::drawCaption(ImVec2(x, std::round(y + (h - ui::caption()->FontSize) * 0.5f)), text, ui::col(ui::tok().dim));
+}
+
+void badge(const ui::PanelStyle&, ImVec2 p, const char* text, ImVec4 ink) {
+    const ImVec2 size = ui::badgeSize(text);
+    ui::drawBadge(ImVec2(p.x, std::round(p.y - size.y * 0.5f)), text, ink, ui::alpha(ink, 0.12f));
 }
 
 void statusDot(const ui::PanelStyle& theme, ImVec2 p, const char* text, ImVec4 ink) {
     const float s = ui::scale();
     auto* draw = ImGui::GetWindowDrawList();
-    draw->AddCircleFilled(ImVec2(p.x + 4 * s, p.y), 4 * s, theme.color(ink));
-    draw->AddText(ImVec2(p.x + 14 * s, std::round(p.y - ImGui::GetTextLineHeight() * 0.5f)), theme.color(theme.text), text);
+    draw->AddCircleFilled(ImVec2(std::round(p.x + 3.5f * s), std::round(p.y)), 3.5f * s, theme.color(ink), 12);
+    ImFont* mono = ui::mono();
+    draw->AddText(mono, mono->FontSize, ImVec2(std::round(p.x + 13 * s), std::round(p.y - mono->FontSize * 0.5f)), theme.color(ink), text);
 }
 }
 
 void App::renderConnectionManager(FilePanel& panel) {
     ui::PanelStyle theme(m_resolvedLightTheme);
     const float s = ui::scale();
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20 * s, 20 * s));
+    const bool asPage = &panel == &m_connectionsWorkspacePanel;
+    const float pagePad = asPage ? 0.0f : std::round(12 * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pagePad, pagePad));
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
     ImGui::BeginChild("##ConnectionManager", ImVec2(0, 0), ImGuiChildFlags_AlwaysUseWindowPadding);
     ImGui::PopStyleColor();
+    const float sectionGap = std::round(12 * s);
 
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     const float fullWidth = ImGui::GetContentRegionAvail().x;
-    const bool twoColumns = fullWidth >= 1000 * s;
-    const float sideWidth = twoColumns ? 340 * s : fullWidth;
-    const float width = twoColumns ? fullWidth - sideWidth - 20 * s : fullWidth;
+    const bool twoColumns = fullWidth >= 980 * s;
+    const float sideWidth = twoColumns ? std::round(std::min(380 * s, std::max(320 * s, fullWidth * 0.28f))) : fullWidth;
+    const float width = twoColumns ? fullWidth - sideWidth - sectionGap : fullWidth;
     const float h = ui::controlHeight();
-    const float rowH = std::round(std::max(52 * s, ImGui::GetFontSize() * 2 + 18 * s));
+    const float rowH = std::round(std::max(54 * s, ImGui::GetFontSize() * 2 + 22 * s));
+    const float savedRowH = std::round(std::max(38 * s, ImGui::GetFontSize() + 22 * s));
+    ImFont* monoFont = ui::mono();
     const ImU32 text = theme.color(theme.text), muted = theme.color(theme.muted);
     ImDrawList* draw = ImGui::GetWindowDrawList();
     float y = origin.y;
@@ -444,13 +485,13 @@ void App::renderConnectionManager(FilePanel& panel) {
         }
         const std::string detail = busy ? (!pending.empty() ? pending : deviceFor(panel).statusText()) : m_connectionFeedback;
         const float cy = y + bannerH * 0.5f;
-        draw->AddCircleFilled(ImVec2(origin.x + 20 * s, cy), 4 * s, theme.color(busy ? theme.gold : theme.blue));
-        ui::drawTextClipped(ImVec2(origin.x + 34 * s, std::round(cy - ImGui::GetTextLineHeight() * 0.5f)), detail, width - 34 * s - 48 * s, text);
+        draw->AddCircleFilled(ImVec2(origin.x + std::round(17 * s), cy), 3.5f * s, theme.color(busy ? theme.blue : theme.green), 12);
+        ui::drawTextClipped(ImVec2(origin.x + std::round(30 * s), std::round(cy - monoFont->FontSize * 0.5f)), detail, width - 30 * s - 48 * s, text, monoFont->FontSize, monoFont);
         if (!busy) {
             ImGui::SetCursorScreenPos(ImVec2(origin.x + width - 6 * s - h, y + 6 * s));
             if (ui::button("##DismissConnectionStatus", ui::Icon::Close, ui::Appearance::Quiet, ImVec2(h, h), "Dismiss")) m_connectionFeedback.clear();
         }
-        y += bannerH + 16 * s;
+        y += bannerH + sectionGap;
     }
 
     auto connectedSlot = [&](const std::string& serial) {
@@ -513,14 +554,14 @@ void App::renderConnectionManager(FilePanel& panel) {
     // ---- Devices table ----
     {
         const int rows = std::max(1, (int)visibleDevices.size());
-        const float headerH = 56 * s, columnsH = 30 * s;
-        const float height = headerH + columnsH + rows * rowH + 8 * s;
+        const float headerH = std::round(kSectionHeaderH * s), columnsH = std::round(kColumnsH * s);
+        const float height = headerH + columnsH + rows * rowH;
         const std::string detail = m_connectionsRefreshing ? "Refreshing" : std::to_string(available) + " available";
         const float rowsTop = deviceSectionHeader(theme, ImVec2(origin.x, y), width, height, "Devices", detail);
 
         // Controls: search, transport filter, refresh
         const float controlsY = y + (headerH - h) * 0.5f;
-        float cx = origin.x + width - 16 * s - h;
+        float cx = origin.x + width - std::round(10 * s) - h;
         ImGui::SetCursorScreenPos(ImVec2(cx, controlsY));
         ImGui::BeginDisabled(m_connectionsRefreshing);
         if (ui::button("##RefreshConnections", ui::Icon::Refresh, ui::Appearance::Secondary, ImVec2(h, h), "Refresh")) {
@@ -536,60 +577,75 @@ void App::renderConnectionManager(FilePanel& panel) {
         }
         ImGui::EndDisabled();
         const char* filters[] = { "All", "USB", "WiFi" };
-        const float filterW = 96 * s;
-        cx -= filterW + 8 * s;
-        ImGui::SetCursorScreenPos(ImVec2(cx, controlsY + (h - ImGui::GetFrameHeight()) * 0.5f));
-        ImGui::SetNextItemWidth(filterW);
-        ui::combo("##ConnectionTransport", &m_connectionFilter, filters, 3);
-        const float searchW = std::min(260 * s, std::max(120 * s, cx - origin.x - 260 * s));
-        cx -= searchW + 8 * s;
-        theme.search("##AvailableDeviceSearch", "Search", m_connectionSearch, sizeof(m_connectionSearch), ImVec2(cx, controlsY), searchW);
+        const float filterW = std::round(96 * s);
+        const float titleEnd = deviceSectionTitleEnd(origin.x, "Devices", detail);
+        if (cx - filterW - std::round(6 * s) >= titleEnd) {
+            cx -= filterW + std::round(6 * s);
+            ImGui::SetCursorScreenPos(ImVec2(cx, std::round(controlsY + (h - ImGui::GetFrameHeight()) * 0.5f)));
+            ImGui::SetNextItemWidth(filterW);
+            ui::combo("##ConnectionTransport", &m_connectionFilter, filters, 3);
+            const float searchW = std::round(std::min(220 * s, cx - std::round(6 * s) - titleEnd));
+            if (searchW >= 90 * s) {
+                cx -= searchW + std::round(6 * s);
+                theme.search("##AvailableDeviceSearch", "Search", m_connectionSearch, sizeof(m_connectionSearch), ImVec2(cx, controlsY), searchW);
+            }
+        }
 
         // Column layout
-        const float x0 = origin.x + 16 * s, x1 = origin.x + width - 16 * s;
-        const float actionW = 96 * s, statusW = 150 * s, linkW = 130 * s;
-        const float actionX = x1 - actionW, statusX = actionX - 16 * s - statusW, linkX = statusX - 16 * s - linkW;
-        const float nameX = x0 + 44 * s, nameW = linkX - 16 * s - nameX;
+        const float x0 = origin.x + std::round(14 * s), x1 = origin.x + width - std::round(14 * s);
+        // Columns drop out from the middle as the card narrows, so names never collide with them.
+        const float actionW = std::round(84 * s), gapW = std::round(16 * s), minName = std::round(140 * s);
+        const float nameX = x0 + std::round(30 * s);
+        float statusW = std::round(130 * s), linkW = std::round(140 * s);
+        if (x1 - actionW - gapW - statusW - gapW - linkW - gapW - nameX < minName) linkW = 0;
+        if (x1 - actionW - gapW - statusW - gapW - nameX < minName) statusW = 0;
+        const float actionX = x1 - actionW;
+        const float statusX = statusW > 0 ? actionX - gapW - statusW : actionX;
+        const float linkX = linkW > 0 ? statusX - gapW - linkW : statusX;
+        const float nameW = std::max(0.0f, linkX - gapW - nameX);
         deviceRowDivider(theme, origin.x, origin.x + width, rowsTop);
-        const float colY = std::round(rowsTop + (columnsH - ImGui::GetTextLineHeight()) * 0.5f);
-        draw->AddText(ImVec2(nameX, colY), muted, "Name");
-        draw->AddText(ImVec2(linkX, colY), muted, "Connection");
-        draw->AddText(ImVec2(statusX, colY), muted, "Status");
+        columnCaption(x0, rowsTop, columnsH, "Name");
+        if (linkW > 0) columnCaption(linkX, rowsTop, columnsH, "Connection");
+        if (statusW > 0) columnCaption(statusX, rowsTop, columnsH, "Status");
         float ry = rowsTop + columnsH;
         deviceRowDivider(theme, origin.x, origin.x + width, ry);
         if (visibleDevices.empty()) {
-            draw->AddText(ImVec2(nameX, std::round(ry + (rowH - ImGui::GetTextLineHeight()) * 0.5f)), muted,
+            draw->AddText(monoFont, monoFont->FontSize, ImVec2(nameX, std::round(ry + (rowH - monoFont->FontSize) * 0.5f)), muted,
                 physicalDevices.empty() ? "No devices found" : "No matching devices");
         }
         for (int i = 0; i < (int)visibleDevices.size(); ++i) {
             const auto& device = visibleDevices[i];
-            ImGui::PushID(device.serial.c_str());
-            const float top = ry + i * rowH, cy = top + rowH * 0.5f;
-            if (i > 0) deviceRowDivider(theme, x0, x1, top);
+            ImGui::PushID(i);
+            const float top = ry + i * rowH, cy = std::round(top + rowH * 0.5f);
+            if (i > 0) deviceRowDivider(theme, origin.x, origin.x + width, top);
             const bool ready = connectedSlot(device.serial) >= 0;
             const std::string pairedWifi = pairedWifiSerial(device);
             const bool both = !pairedWifi.empty();
             const bool wifi = both || isWifiDevice(device);
             const bool app = companion::isSerial(device.serial);
-            theme.tile(ui::Icon::Phone, ImVec2(x0, std::round(cy - 16 * s)), 32 * s / theme.s, wifi ? theme.green : theme.blue);
+            {
+                const float g = std::round(18 * s);
+                ui::icon(ui::Icon::Phone, ImVec2(x0, std::round(cy - g * 0.5f)), g, theme.color(theme.blue));
+            }
             const std::string name = device.model.empty() ? device.serial : device.model;
-            const float line = ImGui::GetTextLineHeight();
-            ui::drawTextClipped(ImVec2(nameX, std::round(cy - line - 1 * s)), name, nameW, text);
-            ui::drawTextClipped(ImVec2(nameX, std::round(cy + 1 * s)), app ? "Companion app" : (both ? device.serial + ", " + pairedWifi : device.serial), nameW, muted);
+            ImFont* bold = ui::semibold();
+            ui::drawTextClipped(ImVec2(nameX, std::round(cy - bold->FontSize - 2 * s)), name, nameW, text, bold->FontSize, bold);
+            ui::drawTextClipped(ImVec2(nameX, std::round(cy + 2 * s)), app ? "Companion app" : (both ? device.serial + " \xC2\xB7 " + pairedWifi : device.serial), nameW, muted, monoFont->FontSize, monoFont);
             const char* link = app ? (wifi ? "App, WiFi" : "App, USB") : both ? "USB + WiFi" : wifi ? "WiFi" : "USB";
-            badge(theme, ImVec2(linkX, cy), link, wifi ? theme.green : theme.blue);
+            if (linkW > 0) badge(theme, ImVec2(linkX, cy), link, wifi ? theme.green : theme.blue);
+            (void)rgb;
             const char* status = ready ? "Ready" : device.state == "device" ? "Preparing" : device.state == "unpaired" ? "Not paired" :
                 device.state == "unauthorized" ? "Allow on phone" : "Offline";
             const ImVec4 statusInk = ready ? theme.green : device.state == "device" || device.state == "unpaired" || device.state == "unauthorized" ? theme.gold : theme.muted;
-            statusDot(theme, ImVec2(statusX, cy), status, statusInk);
+            if (statusW > 0) statusDot(theme, ImVec2(statusX, cy), status, statusInk);
             ImGui::SetCursorScreenPos(ImVec2(actionX, std::round(cy - h * 0.5f)));
             const bool canOpen = device.state == "device" || device.state == "unpaired";
-            if (ui::button(device.state == "unpaired" ? "Pair" : "Open", ui::Icon::None, ready ? ui::Appearance::Primary : ui::Appearance::Secondary,
+            if (ui::button(device.state == "unpaired" ? "Pair##OpenDevice" : "Open##OpenDevice", ui::Icon::None, ready ? ui::Appearance::Primary : ui::Appearance::Secondary,
                     ImVec2(actionW, h), canOpen ? nullptr : status) && true)
                 openDevice(device);
             ImGui::PopID();
         }
-        y += height + 16 * s;
+        y += height + sectionGap;
     }
 
     // ---- Saved WiFi devices ----
@@ -609,36 +665,54 @@ void App::renderConnectionManager(FilePanel& panel) {
             return lower(savedName(left)) < lower(savedName(right));
         });
         const int rows = std::max(1, (int)savedIndices.size());
-        const float headerH = 56 * s, columnsH = 30 * s;
-        const float height = headerH + columnsH + rows * rowH + 8 * s;
+        const float headerH = std::round(kSectionHeaderH * s), columnsH = std::round(kColumnsH * s);
+        const float height = headerH + columnsH + rows * savedRowH;
         const float rowsTop = deviceSectionHeader(theme, ImVec2(origin.x, y), width, height, "Saved WiFi devices",
             std::to_string(m_prefs.savedWifiDevices.size()));
         const float controlsY = y + (headerH - h) * 0.5f;
         const char* sorts[] = { "Name", "Address", "Auto first" };
-        const float sortW = 120 * s;
-        float cx = origin.x + width - 16 * s - sortW;
-        ImGui::SetCursorScreenPos(ImVec2(cx, controlsY + (h - ImGui::GetFrameHeight()) * 0.5f));
-        ImGui::SetNextItemWidth(sortW);
-        ui::combo("##SavedDeviceSort", &m_savedConnectionSort, sorts, 3);
-        const float searchW = std::min(260 * s, std::max(120 * s, cx - origin.x - 300 * s));
-        cx -= searchW + 8 * s;
-        theme.search("##SavedDeviceSearch", "Search", m_savedConnectionSearch, sizeof(m_savedConnectionSearch), ImVec2(cx, controlsY), searchW);
+        const float sortW = std::round(110 * s);
+        float cx = origin.x + width - std::round(10 * s) - sortW;
+        const float savedTitleEnd = deviceSectionTitleEnd(origin.x, "Saved WiFi devices", std::to_string(m_prefs.savedWifiDevices.size()));
+        if (cx >= savedTitleEnd) {
+            ImGui::SetCursorScreenPos(ImVec2(cx, std::round(controlsY + (h - ImGui::GetFrameHeight()) * 0.5f)));
+            ImGui::SetNextItemWidth(sortW);
+            ui::combo("##SavedDeviceSort", &m_savedConnectionSort, sorts, 3);
+            const float searchW = std::round(std::min(220 * s, cx - std::round(6 * s) - savedTitleEnd));
+            if (searchW >= 90 * s) {
+                cx -= searchW + std::round(6 * s);
+                theme.search("##SavedDeviceSearch", "Search", m_savedConnectionSearch, sizeof(m_savedConnectionSearch), ImVec2(cx, controlsY), searchW);
+            }
+        }
 
-        const float x0 = origin.x + 16 * s, x1 = origin.x + width - 16 * s;
-        const float moreW = h, deleteW = ImGui::CalcTextSize("Delete").x + 28 * s, connectW = std::max(96 * s, ImGui::CalcTextSize("Connecting").x + 28 * s);
-        const float moreX = x1 - moreW, deleteX = moreX - 6 * s - deleteW, connectX = deleteX - 6 * s - connectW;
-        const float autoW = 130 * s, autoX = connectX - 16 * s - autoW;
-        const float addressW = 180 * s, addressX = autoX - 16 * s - addressW;
-        const float nameX = x0 + 44 * s, nameW = addressX - 16 * s - nameX;
+        const float rowButtonH = std::round(26 * s);
+        const float x0 = origin.x + std::round(14 * s), x1 = origin.x + width - std::round(10 * s);
+        ImFont* buttonFont = ui::medium();
+        const float moreW = rowButtonH, deleteW = std::round(buttonFont->CalcTextSizeA(buttonFont->FontSize, FLT_MAX, 0, "Delete").x + 22 * s);
+        const float connectW = std::round(std::max(80 * s, buttonFont->CalcTextSizeA(buttonFont->FontSize, FLT_MAX, 0, "Connecting").x + 22 * s));
+        // Narrow cards drop the address column first, then the Delete button (Remove stays in the More menu),
+        // then the checkbox label, so the name always keeps room.
+        const float nameX = x0 + std::round(26 * s), minName = std::round(120 * s), gapW = std::round(16 * s);
+        float addressW = std::round(ui::textSize(monoFont, monoFont->FontSize, "000.000.000.000:00000").x + 4 * s);
+        float autoW = std::round(120 * s);
+        float delW = deleteW;
+        auto nameRoom = [&]() { return x1 - moreW - (delW > 0 ? 4 * s + delW : 0) - 4 * s - connectW - gapW - autoW - (addressW > 0 ? gapW + addressW : 0) - gapW - nameX; };
+        if (nameRoom() < minName) addressW = 0;
+        if (nameRoom() < minName) delW = 0;
+        if (nameRoom() < minName) autoW = std::round(ImGui::GetFrameHeight());
+        const bool autoLabel = autoW > ImGui::GetFrameHeight() + 1;
+        const float moreX = x1 - moreW, deleteX = delW > 0 ? moreX - 4 * s - delW : moreX, connectX = deleteX - 4 * s - connectW;
+        const float autoX = connectX - gapW - autoW;
+        const float addressX = addressW > 0 ? autoX - gapW - addressW : autoX;
+        const float nameW = std::max(0.0f, addressX - gapW - nameX);
         deviceRowDivider(theme, origin.x, origin.x + width, rowsTop);
-        const float colY = std::round(rowsTop + (columnsH - ImGui::GetTextLineHeight()) * 0.5f);
-        draw->AddText(ImVec2(nameX, colY), muted, "Name");
-        draw->AddText(ImVec2(addressX, colY), muted, "Address");
-        draw->AddText(ImVec2(autoX, colY), muted, "On launch");
+        columnCaption(x0, rowsTop, columnsH, "Name");
+        if (addressW > 0) columnCaption(addressX, rowsTop, columnsH, "Address");
+        if (autoLabel) columnCaption(autoX, rowsTop, columnsH, "On launch");
         float ry = rowsTop + columnsH;
         deviceRowDivider(theme, origin.x, origin.x + width, ry);
         if (savedIndices.empty()) {
-            draw->AddText(ImVec2(nameX, std::round(ry + (rowH - ImGui::GetTextLineHeight()) * 0.5f)), muted,
+            draw->AddText(monoFont, monoFont->FontSize, ImVec2(nameX, std::round(ry + (savedRowH - monoFont->FontSize) * 0.5f)), muted,
                 m_prefs.savedWifiDevices.empty() ? "No saved devices" : "No matching devices");
         }
         int deleteIndex = -1;
@@ -646,33 +720,39 @@ void App::renderConnectionManager(FilePanel& panel) {
             const int index = savedIndices[row];
             auto& saved = m_prefs.savedWifiDevices[index];
             const std::string address = wifiAddress(saved);
-            const float top = ry + row * rowH, cy = top + rowH * 0.5f;
-            if (row > 0) deviceRowDivider(theme, x0, x1, top);
-            ImGui::PushID(address.c_str());
-            theme.tile(ui::Icon::Wifi, ImVec2(x0, std::round(cy - 16 * s)), 32 * s / theme.s, theme.green);
-            const float textY = std::round(cy - ImGui::GetTextLineHeight() * 0.5f);
-            ui::drawTextClipped(ImVec2(nameX, textY), savedName(saved), nameW, text);
-            ui::drawTextClipped(ImVec2(addressX, textY), address, addressW, muted);
-            ImGui::SetCursorScreenPos(ImVec2(autoX, std::round(cy - ImGui::GetFrameHeight() * 0.5f)));
-            if (ui::checkbox("Connect##Reconnect", &saved.autoConnect)) m_prefs.save();
+            const float top = ry + row * savedRowH, cy = std::round(top + savedRowH * 0.5f);
+            if (row > 0) deviceRowDivider(theme, origin.x, origin.x + width, top);
+            ImGui::PushID(index);
+            {
+                const float g = std::round(15 * s);
+                ui::icon(ui::Icon::Wifi, ImVec2(x0, std::round(cy - g * 0.5f)), g, theme.color(theme.green));
+            }
+            ui::drawTextClipped(ImVec2(nameX, std::round(cy - ImGui::GetFontSize() * 0.5f)), savedName(saved), nameW, text);
+            if (addressW > 0)
+                ui::drawTextClipped(ImVec2(addressX, std::round(cy - monoFont->FontSize * 0.5f)), address, addressW, muted, monoFont->FontSize, monoFont);
+            ImGui::SetCursorScreenPos(ImVec2(autoX, std::round(cy - std::max(ImGui::GetFrameHeight(), ImGui::GetFontSize() + 8 * s) * 0.5f)));
+            if (ui::checkbox(autoLabel ? "Connect##Reconnect" : "##Reconnect", &saved.autoConnect)) m_prefs.save();
+            if (!autoLabel) ui::tooltip("Connect on launch");
             ImGui::BeginDisabled(!m_connectionPendingSerial.empty());
-            ImGui::SetCursorScreenPos(ImVec2(connectX, std::round(cy - h * 0.5f)));
+            ImGui::SetCursorScreenPos(ImVec2(connectX, std::round(cy - rowButtonH * 0.5f)));
             if (ui::button(m_connectionPendingSerial == address ? "Connecting##ConnectSaved" : "Connect##ConnectSaved", ui::Icon::None,
-                    ui::Appearance::Secondary, ImVec2(connectW, h))) {
+                    ui::Appearance::Secondary, ImVec2(connectW, rowButtonH))) {
                 if (connectedSlot(address) >= 0) openDevice(DeviceInfo{address, savedName(saved), "device"});
                 else connectFromManager(address, true);
             }
             ImGui::EndDisabled();
-            ImGui::SetCursorScreenPos(ImVec2(deleteX, std::round(cy - h * 0.5f)));
-            if (ui::button("Delete##DeleteSaved", ui::Icon::None, ui::Appearance::Secondary, ImVec2(deleteW, h))) deleteIndex = index;
-            ImGui::SetCursorScreenPos(ImVec2(moreX, std::round(cy - h * 0.5f)));
-            if (ui::button("##SavedDeviceMore", ui::Icon::MoreVertical, ui::Appearance::Quiet, ImVec2(moreW, h), "More")) ImGui::OpenPopup("##SavedDeviceMenu");
+            if (delW > 0) {
+                ImGui::SetCursorScreenPos(ImVec2(deleteX, std::round(cy - rowButtonH * 0.5f)));
+                if (ui::button("Delete##DeleteSaved", ui::Icon::None, ui::Appearance::Danger, ImVec2(delW, rowButtonH), "Remove this saved device")) deleteIndex = index;
+            }
+            ImGui::SetCursorScreenPos(ImVec2(moreX, std::round(cy - rowButtonH * 0.5f)));
+            if (ui::button("##SavedDeviceMore", ui::Icon::More, ui::Appearance::Quiet, ImVec2(moreW, rowButtonH), "More")) ImGui::OpenPopup("##SavedDeviceMenu");
             if (ImGui::BeginPopup("##SavedDeviceMenu")) {
-                if (ImGui::MenuItem("Copy address")) ImGui::SetClipboardText(address.c_str());
-                if (!saved.serial.empty() && ImGui::MenuItem("Copy serial")) ImGui::SetClipboardText(saved.serial.c_str());
-                if (ImGui::MenuItem("Connect on launch", nullptr, &saved.autoConnect)) m_prefs.save();
+                if (ui::menuItem("Copy address")) ImGui::SetClipboardText(address.c_str());
+                if (!saved.serial.empty() && ui::menuItem("Copy serial")) ImGui::SetClipboardText(saved.serial.c_str());
+                if (ui::menuItem("Connect on launch", nullptr, &saved.autoConnect)) m_prefs.save();
                 ImGui::Separator();
-                if (ImGui::MenuItem("Remove")) deleteIndex = index;
+                if (ui::menuItemDanger("Remove")) deleteIndex = index;
                 ImGui::EndPopup();
             }
             ImGui::PopID();
@@ -684,7 +764,7 @@ void App::renderConnectionManager(FilePanel& panel) {
             m_statusMessage = "Removed saved device: " + name;
             m_statusTime = std::chrono::steady_clock::now();
         }
-        y += height + 16 * s;
+        y += height + sectionGap;
     }
 
     // ---- Companion app ----
@@ -693,52 +773,58 @@ void App::renderConnectionManager(FilePanel& panel) {
 
     // ---- Add a device ----
     {
-        const ImVec2 p = twoColumns ? ImVec2(origin.x + width + 20 * s, origin.y) : ImVec2(origin.x, y);
+        const ui::Tokens& t = ui::tok();
+        const ImVec2 p = twoColumns ? ImVec2(origin.x + width + sectionGap, origin.y) : ImVec2(origin.x, y);
         const float w = sideWidth;
-        const float pad = 16 * s;
+        const float pad = std::round(14 * s);
         const float inner = w - pad * 2;
-        const float line = ImGui::GetTextLineHeight();
+        const float line = ImGui::GetFontSize();
+        const float captionH = ui::caption()->FontSize;
         const char* usbSteps[] = { "Turn on USB debugging in Developer options", "Connect the USB cable", "Tap Allow on the phone" };
-        const float groupGap = 18 * s;
-        const float stepH = std::round(line + 12 * s);
-        const float height = 56 * s + (line + 8 * s) + 3 * stepH + 10 * s + h + groupGap + (line + 8 * s) + h + groupGap +
-            (line + 8 * s) + line + 10 * s + h + pad;
+        const float stepH = std::round(line + 10 * s);
+        const float bigH = std::round(32 * s);
+        auto sectionHeight = [&](float content) { return pad + captionH + std::round(10 * s) + content + pad; };
+        const float usbH = sectionHeight(3 * stepH + std::round(8 * s) + bigH);
+        const float wifiH = sectionHeight(bigH);
+        const float appH = sectionHeight(line + std::round(10 * s) + bigH);
+        const float headerH = std::round(kSectionHeaderH * s);
+        const float height = headerH + usbH + wifiH + appH;
         const float top = deviceSectionHeader(theme, p, w, height, "Add a device", "");
-        deviceRowDivider(theme, p.x, p.x + w, top);
-        float cy = top + 14 * s;
+        float cy = top;
         auto group = [&](const char* title) {
-            draw->AddText(ImVec2(p.x + pad, cy), muted, title);
-            cy += line + 8 * s;
+            deviceRowDivider(theme, p.x, p.x + w, cy);
+            cy += pad;
+            ui::drawCaption(ImVec2(p.x + pad, cy), title, ui::col(t.dim));
+            cy += captionH + std::round(10 * s);
         };
         group("USB");
-        ImFont* bold = ui::semiboldFont ? ui::semiboldFont : ImGui::GetFont();
         for (int i = 0; i < 3; ++i) {
-            const float r = 9 * s;
-            const ImVec2 c(p.x + pad + r, cy + stepH * 0.5f);
-            draw->AddCircleFilled(c, r, ImGui::GetColorU32(ImGuiCol_FrameBgHovered));
-            const char number[] = { static_cast<char>('1' + i), '\0' };
-            const float numSize = ImGui::GetFontSize() * 0.85f;
-            const ImVec2 numExtent = bold->CalcTextSizeA(numSize, FLT_MAX, 0, number);
-            draw->AddText(bold, numSize, ImVec2(std::round(c.x - numExtent.x * 0.5f), std::round(c.y - numExtent.y * 0.5f)), text, number);
-            ui::drawTextClipped(ImVec2(p.x + pad + 2 * r + 10 * s, std::round(c.y - line * 0.5f)), usbSteps[i], inner - 2 * r - 10 * s, text);
+            const char number[] = { '0', static_cast<char>('1' + i), '\0' };
+            const float rowCenter = std::round(cy + stepH * 0.5f);
+            draw->AddText(monoFont, monoFont->FontSize, ImVec2(p.x + pad, std::round(rowCenter - monoFont->FontSize * 0.5f)), ui::col(t.accent), number);
+            const float numW = ui::textSize(monoFont, monoFont->FontSize, "00").x + std::round(10 * s);
+            ui::drawTextClipped(ImVec2(p.x + pad + numW, std::round(rowCenter - line * 0.5f)), usbSteps[i], inner - numW, ui::col(t.text2));
             cy += stepH;
         }
-        cy += 10 * s;
+        cy += std::round(8 * s);
         ImGui::SetCursorScreenPos(ImVec2(p.x + pad, cy));
-        if (ui::button("Switch a USB phone to WiFi##RunConnectionSetup", ui::Icon::Wand, ui::Appearance::Secondary, ImVec2(inner, h))) openWifiWizard();
-        cy += h + groupGap;
+        if (ui::button("Switch a USB phone to WiFi##RunConnectionSetup", ui::Icon::Wifi, ui::Appearance::Secondary, ImVec2(inner, bigH))) openWifiWizard();
+        cy += bigH + pad;
         group("WiFi, Android 11 or newer");
         ImGui::SetCursorScreenPos(ImVec2(p.x + pad, cy));
-        if (ui::button("Pair with QR code##PairConnectionWifi", ui::Icon::Link, ui::Appearance::Primary, ImVec2(inner, h))) openWifiPairing();
-        cy += h + groupGap;
+        if (ui::button("Pair with QR code##PairConnectionWifi", ui::Icon::Qr, ui::Appearance::Primary, ImVec2(inner, bigH))) openWifiPairing();
+        cy += bigH + pad;
         group("Without USB debugging");
-        ui::drawTextClipped(ImVec2(p.x + pad, cy), "Use the Fast Enough Companion app", inner, text);
-        cy += line + 10 * s;
-        const float addW = ImGui::CalcTextSize("Add").x + 32 * s;
+        ui::drawTextClipped(ImVec2(p.x + pad, cy), "Use the Fast Enough Companion app", inner, ui::col(t.text2));
+        cy += line + std::round(10 * s);
+        ImFont* buttonFont = ui::medium();
+        const float addW = std::round(buttonFont->CalcTextSizeA(buttonFont->FontSize, FLT_MAX, 0, "Add").x + 28 * s);
+        ImGui::PushFont(monoFont);
         theme.search("##CompanionAddress", "Phone IP address", m_companionAddress, sizeof(m_companionAddress),
-            ImVec2(p.x + pad, cy), inner - addW - 8 * s, ui::Icon::None);
+            ImVec2(p.x + pad, cy), inner - addW - std::round(6 * s), ui::Icon::None, bigH);
+        ImGui::PopFont();
         ImGui::SetCursorScreenPos(ImVec2(p.x + pad + inner - addW, cy));
-        if (ui::button("Add##AddCompanionAddress", ui::Icon::None, ui::Appearance::Secondary, ImVec2(addW, h), "Add a phone by its IP address")) {
+        if (ui::button("Add##AddCompanionAddress", ui::Icon::None, ui::Appearance::Secondary, ImVec2(addW, bigH), "Add a phone by its IP address")) {
             std::string address = m_companionAddress;
             address.erase(0, address.find_first_not_of(" \t"));
             address.erase(address.find_last_not_of(" \t") + 1);
@@ -748,7 +834,7 @@ void App::renderConnectionManager(FilePanel& panel) {
                 m_companionAddress[0] = '\0';
             }
         }
-        leftBottom = std::max(leftBottom, p.y + height + 16 * s);
+        leftBottom = std::max(leftBottom, p.y + height + sectionGap);
     }
 
     ImGui::SetCursorScreenPos(ImVec2(origin.x, leftBottom));

@@ -83,127 +83,66 @@ bool App::panelAvailable(const FilePanel& panel) const {
 }
 
 void App::renderDeviceRootButton(int slot, FilePanel* panel) {
+    const float s = ui::scale();
+    const ui::Tokens& t = ui::tok();
     auto& session = deviceSession(slot);
     bool pending = session.rootRequestPending;
     bool root = session.connected && session.client.useRoot();
     bool canChange = canChangeDeviceRoot(slot);
-    ImGui::BeginDisabled(pending || (!root && !canChange));
     const char* hint = pending ? "Approve the root request on your phone." :
         root ? "Root access is active. Browse the filesystem or disable root." :
         canChange ? "Request root access on this device and open /. The phone must already be rooted." :
         "Connect the device, finish its transfers and unmount its drive before changing root access.";
-    if (ui::button(pending ? "ROOT..." : root ? "ROOT ON" : "ROOT", ui::Icon::None,
-            root ? ui::Appearance::Selected : ui::Appearance::Secondary, ImVec2(0, ui::controlHeight()), hint)) {
+    const char* label = pending ? "ROOT..." : root ? "ROOT ON" : "ROOT";
+    ImFont* font = ui::monoMedium();
+    const float glyph = std::round(12 * s);
+    const float h = std::round(22 * s);
+    const float w = std::round(ui::textSize(font, font->FontSize, label).x + glyph + 5 * s + 16 * s);
+    ImGui::BeginDisabled(pending || (!root && !canChange));
+    const bool disabled = ui::itemDisabled();
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const ImVec2 a(std::round(p.x), std::round(p.y));
+    const bool pressed = ImGui::InvisibleButton("##RootButton", ImVec2(w, h));
+    const bool hovered = ImGui::IsItemHovered() && !disabled;
+    if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    const ImVec2 b(a.x + w, a.y + h);
+    ImVec4 ink;
+    if (root) {
+        draw->AddRectFilled(a, b, ui::col(hovered ? ui::shade(t.accent, 0.10f) : t.accent), 3 * s);
+        ink = t.onAccent;
+    } else {
+        draw->AddRectFilled(a, b, ui::col(hovered ? t.hover : t.raised), 3 * s);
+        draw->AddRect(a, b, ui::col(pending ? ui::alpha(t.accent, 0.6f) : t.borderStrong), 3 * s);
+        ink = pending ? t.accent : disabled ? t.disabled : t.text2;
+    }
+    const float textW = ui::textSize(font, font->FontSize, label).x;
+    const float startX = std::round(a.x + (w - textW - glyph - 5 * s) * 0.5f);
+    ui::icon(ui::Icon::Shield, ImVec2(startX, std::round(a.y + (h - glyph) * 0.5f)), glyph, ui::col(ink));
+    draw->AddText(font, font->FontSize, ImVec2(startX + glyph + std::round(5 * s), std::round(a.y + (h - font->FontSize) * 0.5f)), ui::col(ink), label);
+    ui::tooltip(hint);
+    if (pressed) {
         if (root) ImGui::OpenPopup("##RootActions");
         else requestDeviceRoot(slot, true, panel);
     }
     ImGui::EndDisabled();
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6*s, 6*s));
     if (ImGui::BeginPopup("##RootActions")) {
-        ImGui::TextUnformatted("Root access is active");
+        ui::sectionLabel("Root access is active");
         ImGui::Separator();
-        if (panel && ImGui::MenuItem("Open filesystem /")) navigateToDirectory(*panel, "/");
-        if (ImGui::MenuItem("Disable root access", nullptr, false, canChange)) requestDeviceRoot(slot, false);
+        if (panel && ui::menuItem("Open filesystem /")) navigateToDirectory(*panel, "/");
+        if (ui::menuItem("Disable root access", nullptr, false, canChange)) requestDeviceRoot(slot, false);
         ImGui::EndPopup();
     }
+    ImGui::PopStyleVar();
 }
 
-void App::renderWorkspaceHeader() {
-    const float s = ui::scale();
-    const float height = ui::controlHeight()+16*s;
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18*s,8*s));
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0);
-    ImGui::PushStyleColor(ImGuiCol_ChildBg,ImVec4(0,0,0,0));
-    ImGui::BeginChild("##WorkspaceHeader", ImVec2(0,height), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_AlwaysUseWindowPadding);
-    ImDrawList* headerDraw=ImGui::GetWindowDrawList();
-    const ImVec2 headerPos=ImGui::GetWindowPos();
-    const float headerWidth=ImGui::GetWindowWidth();
-    headerDraw->AddLine(ImVec2(headerPos.x,headerPos.y+height-1),ImVec2(headerPos.x+headerWidth,headerPos.y+height-1),ImGui::GetColorU32(ImGuiCol_Border));
-    const float centerY=headerPos.y+height*0.5f;
-
-    const char* title="Files";
-    switch(currentWorkspace()) {
-    case Workspace::Settings: title="Settings"; break;
-    case Workspace::Apps: title="Apps"; break;
-    case Workspace::Backups: title="Backups"; break;
-    case Workspace::Devices: title="Devices"; break;
-    default: break;
-    }
-    ImFont* titleFont=ui::semiboldFont?ui::semiboldFont:ImGui::GetFont();
-    const float titleSize=ImGui::GetFontSize()*1.15f;
-    const ImVec2 titleExtent=titleFont->CalcTextSizeA(titleSize,FLT_MAX,0,title);
-    headerDraw->AddText(titleFont,titleSize,ImVec2(std::round(headerPos.x+18*s),std::round(centerY-titleExtent.y*0.5f)),ImGui::GetColorU32(ImGuiCol_Text),title);
-
-    int ready=0;
-    for (int i=0;i < deviceSessionCount();++i) if (deviceSession(i).connected&&deviceSession(i).client.isServerRunning()) ++ready;
-    std::string deviceLabel=ready==0?"No phone":std::to_string(ready)+(ready==1?" phone":" phones");
-    const ImVec2 deviceText=ImGui::CalcTextSize(deviceLabel.c_str());
-    const ImVec2 pillSize(std::round(deviceText.x+40*s),ui::controlHeight());
-    const float pillX=headerPos.x+headerWidth-18*s-pillSize.x;
-
-    // Command search field, centered between the title and the phone pill.
-    {
-        const float left=headerPos.x+18*s+titleExtent.x+24*s;
-        const float right=pillX-16*s;
-        const float searchW=std::min(440*s,right-left);
-        if(searchW>120*s) {
-            const float x=std::max(left,headerPos.x+(headerWidth-searchW)*0.5f);
-            const float w=std::min(searchW,right-x);
-            const ImVec2 a(std::round(x),std::round(centerY-ui::controlHeight()*0.5f));
-            ImGui::SetCursorScreenPos(a);
-            if(ImGui::InvisibleButton("##CommandSearch",ImVec2(w,ui::controlHeight()))) m_showCommandPalette=true;
-            const bool hovered=ImGui::IsItemHovered();
-            if(hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-            const ImVec2 b(a.x+w,a.y+ui::controlHeight());
-            headerDraw->AddRectFilled(a,b,ImGui::GetColorU32(hovered?ImGuiCol_FrameBgHovered:ImGuiCol_FrameBg),6*s);
-            headerDraw->AddRect(a,b,ImGui::GetColorU32(ImGuiCol_Border),6*s);
-            const ImU32 muted=ImGui::GetColorU32(ImGuiCol_TextDisabled);
-            ui::icon(ui::Icon::Search,ImVec2(a.x+10*s,centerY-8*s),16*s,muted);
-            const char* key="Ctrl+K";
-            const ImVec2 keySize=ImGui::CalcTextSize(key);
-            const ImVec2 capMin(std::round(b.x-8*s-keySize.x-12*s),std::round(centerY-keySize.y*0.5f-3*s));
-            const ImVec2 capMax(b.x-8*s,capMin.y+keySize.y+6*s);
-            headerDraw->AddRect(capMin,capMax,ImGui::GetColorU32(ImGuiCol_Border),4*s);
-            headerDraw->AddText(ImVec2(capMin.x+6*s,capMin.y+3*s),muted,key);
-            ui::drawTextClipped(ImVec2(a.x+34*s,std::round(centerY-ImGui::GetTextLineHeight()*0.5f)),"Search commands",
-                capMin.x-12*s-(a.x+34*s),muted);
-        }
-    }
-
-    {
-        ui::PanelStyle theme(m_resolvedLightTheme);
-        const ImVec4 ink=ready>0?theme.green:theme.muted;
-        const ImVec2 pillPos(std::round(pillX),std::round(centerY-pillSize.y*0.5f));
-        ImGui::SetCursorScreenPos(pillPos);
-        if(ImGui::InvisibleButton("##Devices",pillSize)) ImGui::OpenPopup("##WorkspaceDevices");
-        const bool hovered=ImGui::IsItemHovered();
-        if(hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-        const ImVec2 pillMax(pillPos.x+pillSize.x,pillPos.y+pillSize.y);
-        headerDraw->AddRectFilled(pillPos,pillMax,ImGui::GetColorU32(hovered?ImGuiCol_ButtonHovered:ImGuiCol_Button),6*s);
-        headerDraw->AddRect(pillPos,pillMax,ImGui::GetColorU32(ImGuiCol_Border),6*s);
-        headerDraw->AddCircleFilled(ImVec2(pillPos.x+16*s,centerY),4*s,ImGui::GetColorU32(ink));
-        headerDraw->AddText(ImVec2(pillPos.x+28*s,std::round(centerY-deviceText.y*0.5f)),ImGui::GetColorU32(ImGuiCol_Text),deviceLabel.c_str());
-    }
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10*ui::scale(), 10*ui::scale()));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10*ui::scale(), 9*ui::scale()));
-    if (ImGui::BeginPopup("##WorkspaceDevices")) {
-        for (int slot=0;slot < deviceSessionCount();++slot) {
-            if (deviceSession(slot).serial.empty()) continue;
-            std::string name=deviceDisplayName(slot)+(deviceSession(slot).connected?"":" (disconnected)")+"##device"+std::to_string(slot);
-            if (ImGui::MenuItem(name.c_str())) { m_detailsDeviceSlot=slot; m_workspaceDrawer=2; }
-        }
-        ImGui::Separator();
-        if (ImGui::MenuItem("Connect a device...")) switchWorkspace(Workspace::Devices);
-        if (ImGui::MenuItem("Pair over WiFi...")) openWifiPairing();
-        ImGui::EndPopup();
-    }
-    ImGui::PopStyleVar(2);
-    ImGui::EndChild();
-    ImGui::PopStyleColor();
-    ImGui::PopStyleVar(2);
-}
+// The workspace header moved into the title bar (renderTitleBar) and the status bar.
+void App::renderWorkspaceHeader() {}
 
 void App::renderWorkspaceToolbar() {
     const float s=ui::scale();
+    const ui::Tokens& t=ui::tok();
     FilePanel& source=m_lastFocusedPanel==&m_leftPanel?m_leftPanel:m_rightPanel;
     FilePanel& destination=&source==&m_leftPanel?m_rightPanel:m_leftPanel;
     bool fileView=!source.isApps&&!source.isConnections;
@@ -211,152 +150,214 @@ void App::renderWorkspaceToolbar() {
     bool canTransfer=hasSelection&&panelAvailable(source)&&panelAvailable(destination)&&!destination.isApps;
     if (source.isAndroid&&destination.isAndroid&&source.deviceSlot==destination.deviceSlot) canTransfer=false;
     bool canMove=canTransfer&&!source.isAndroid&&!destination.isAndroid;
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(16*s,6*s));
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding,0);
-    ImGui::PushStyleColor(ImGuiCol_ChildBg,ImVec4(0,0,0,0));
-    ImGui::BeginChild("##WorkspaceToolbar",ImVec2(0,ui::controlHeight()+12*s),ImGuiChildFlags_None,ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_AlwaysUseWindowPadding);
-    bool wide=ImGui::GetWindowWidth()>900*ui::textScale();
-    {
-        const float chipWidth=(wide?190.0f:130.0f)*s;
-        const ImVec2 chip=ImGui::GetCursorScreenPos();
-        const float textY=std::round(chip.y+(ui::controlHeight()-ImGui::GetTextLineHeight())*0.5f);
-        if(hasSelection) {
-            const std::string text=std::to_string(source.selectedIndices.size())+" selected, "+formatSize(source.selectedFileSize());
-            ui::drawTextClipped(ImVec2(chip.x,textY),text,chipWidth,ImGui::GetColorU32(ImGuiCol_Text));
-        } else {
-            ui::drawTextClipped(ImVec2(chip.x,textY),"No selection",chipWidth,ImGui::GetColorU32(ImGuiCol_TextDisabled));
-        }
-        ImGui::Dummy(ImVec2(chipWidth,ui::controlHeight()));
+    const bool canRename=hasSelection&&source.selectedIndices.size()==1&&panelAvailable(source);
+    const bool canDelete=hasSelection&&panelAvailable(source);
+    const bool canCreate=fileView&&panelAvailable(source);
+
+    const float height=std::round(44*s);
+    const float h=ui::controlHeight();
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(0,0));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg,t.canvas);
+    ImGui::BeginChild("##WorkspaceToolbar",ImVec2(ImGui::GetContentRegionAvail().x,height),ImGuiChildFlags_None,ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleColor();ImGui::PopStyleVar();
+    ImDrawList* draw=ImGui::GetWindowDrawList();
+    const ImVec2 origin=ImGui::GetWindowPos();
+    const float width=ImGui::GetWindowWidth();
+    draw->AddLine(ImVec2(origin.x,origin.y+height-1),ImVec2(origin.x+width,origin.y+height-1),ui::col(t.border));
+    const float pad=std::round(10*s);
+    const float y=std::round(origin.y+(height-1-h)*0.5f);
+    const float centerY=y+h*0.5f;
+
+    // Measure the full layout first so narrow windows switch to icon buttons instead of clipping.
+    ImFont* font=ui::medium();
+    auto labelW=[&](const char* label,bool withIcon){return std::round(ui::textSize(font,font->FontSize,label).x+(withIcon?15*s+7*s+20*s:22*s));};
+    std::string copyLabel="Copy to "+panelDisplayName(destination);
+    const float compareW=labelW("Compare",true);
+    const float copyW=std::min(std::round(260*s),labelW(copyLabel.c_str(),true));
+    const std::string selection=hasSelection?std::to_string(source.selectedIndices.size())+" selected, "+formatSize(source.selectedFileSize()):std::string("No selection");
+    ImFont* mono=ui::mono();
+    const float selectionW=std::round(std::min(220*s,ui::textSize(mono,mono->FontSize,selection.c_str()).x));
+    const float fullW=pad+selectionW+10*s+copyW+labelW("Move",true)+labelW("Rename",true)+labelW("Delete",true)+13*s+labelW("New folder",true)+h+16*s+compareW+pad;
+    const bool compact=fullW>width;
+    const bool tiny=compact&&(pad+copyW+h*5+13*s+compareW+pad+selectionW>width);
+
+    float x=origin.x+pad;
+    if(!tiny) {
+        ui::drawTextCentered(ImVec2(x,0),centerY,selection,selectionW,ui::col(hasSelection?t.text2:t.dim),mono);
+        x+=selectionW+std::round(10*s);
     }
-    ImGui::SameLine(0,10*s);
+    auto place=[&](float w){ImGui::SetCursorScreenPos(ImVec2(std::round(x),y));x+=w+std::round(2*s);};
     ImGui::BeginDisabled(!canTransfer);
-    std::string name=panelDisplayName(destination);
-    std::string copyLabel="Copy to "+name;
-    const float copyWidth=std::min(260*s,ImGui::CalcTextSize(copyLabel.c_str()).x+48*s);
-    if(ui::button(copyLabel.c_str(),ui::Icon::Copy,ui::Appearance::Primary,ImVec2(copyWidth,ui::controlHeight()),
+    place(copyW);
+    if(ui::button(copyLabel.c_str(),ui::Icon::Copy,ui::Appearance::Primary,ImVec2(copyW,h),
             source.isAndroid?"Copy selection (F7)":"Copy selection (F6)")) startWorkspaceTransfer(false);
     ImGui::EndDisabled();
-    if(wide) {
-        ImGui::SameLine(0,6*s); ImGui::BeginDisabled(!canMove);
-        if(ui::button("Move",ui::Icon::Move,ui::Appearance::Secondary,ImVec2(0,ui::controlHeight()),"Move between local folders")) startWorkspaceTransfer(true);
-        ImGui::EndDisabled();
-        const bool canRename=hasSelection&&source.selectedIndices.size()==1&&panelAvailable(source);
-        ImGui::SameLine(0,6*s); ImGui::BeginDisabled(!canRename);
-        if(ui::button("Rename",ui::Icon::Pencil,ui::Appearance::Secondary,ImVec2(0,ui::controlHeight()),"Rename (F2)")) {
-            m_contextPanel=&source; m_contextIndex=*source.selectedIndices.begin(); strcpy_s(m_renameBuf,source.entryName(m_contextIndex).c_str()); m_showRenamePopup=true;
+    struct Action { const char* label; const char* id; ui::Icon icon; bool enabled; const char* hint; int which; };
+    const Action actions[]={
+        {"Move","##ToolbarMove",ui::Icon::Move,canMove,"Move between local folders",0},
+        {"Rename","##ToolbarRename",ui::Icon::Pencil,canRename,"Rename (F2)",1},
+        {"Delete","##ToolbarDelete",ui::Icon::Trash,canDelete,"Delete (Del)",2},
+    };
+    for(const auto& action:actions) {
+        const float w=compact?h:labelW(action.label,true);
+        ImGui::BeginDisabled(!action.enabled);
+        place(w);
+        std::string id=(compact?std::string():std::string(action.label))+action.id;
+        if(ui::button(id.c_str(),action.icon,ui::Appearance::Quiet,ImVec2(w,h),action.hint)) {
+            if(action.which==0) startWorkspaceTransfer(true);
+            else if(action.which==1){m_contextPanel=&source;m_contextIndex=*source.selectedIndices.begin();strcpy_s(m_renameBuf,source.entryName(m_contextIndex).c_str());m_showRenamePopup=true;}
+            else {m_contextPanel=&source;m_contextIndex=*source.selectedIndices.begin();m_deletePermanent=false;m_showDeleteConfirm=true;}
         }
-        ImGui::EndDisabled();
-        ImGui::SameLine(0,6*s); ImGui::BeginDisabled(!hasSelection||!panelAvailable(source));
-        if(ui::button("Delete",ui::Icon::Trash,ui::Appearance::Secondary,ImVec2(0,ui::controlHeight()),"Delete (Del)")) {
-            m_contextPanel=&source; m_contextIndex=*source.selectedIndices.begin(); m_deletePermanent=false; m_showDeleteConfirm=true;
-        }
-        ImGui::EndDisabled();
-        ImGui::SameLine(0,6*s); ImGui::BeginDisabled(!fileView||!panelAvailable(source));
-        if(ui::button("New folder",ui::Icon::Plus,ui::Appearance::Secondary,ImVec2(0,ui::controlHeight()))) { m_contextPanel=&source; m_newFolderName[0]=0; m_showNewFolderPopup=true; }
         ImGui::EndDisabled();
     }
-    ImGui::SameLine(0,4*s);
-    if(ui::button("##FileActions",ui::Icon::More,ui::Appearance::Quiet,ImVec2(ui::controlHeight(),ui::controlHeight()),"More actions")) ImGui::OpenPopup("##FileActionsMenu");
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10*ui::scale(), 10*ui::scale()));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10*ui::scale(), 9*ui::scale()));
+    // Separator between selection actions and folder actions.
+    x+=std::round(5*s);
+    draw->AddLine(ImVec2(std::round(x),std::round(centerY-9*s)),ImVec2(std::round(x),std::round(centerY+9*s)),ui::col(t.borderStrong));
+    x+=std::round(6*s);
+    {
+        const float w=compact?h:labelW("New folder",true);
+        ImGui::BeginDisabled(!canCreate);
+        place(w);
+        if(ui::button(compact?"##ToolbarNewFolder":"New folder##ToolbarNewFolder",ui::Icon::Plus,ui::Appearance::Quiet,ImVec2(w,h),"New folder")) {
+            m_contextPanel=&source; m_newFolderName[0]=0; m_showNewFolderPopup=true;
+        }
+        ImGui::EndDisabled();
+    }
+    place(h);
+    if(ui::button("##FileActions",ui::Icon::More,ui::Appearance::Quiet,ImVec2(h,h),"More actions")) ImGui::OpenPopup("##FileActionsMenu");
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6*s, 6*s));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8*s, 4*s));
     if(ImGui::BeginPopup("##FileActionsMenu")) {
-        if(ImGui::MenuItem("Move to other pane",nullptr,false,canMove)) startWorkspaceTransfer(true);
-        if(ImGui::MenuItem("Rename...","F2",false,hasSelection&&source.selectedIndices.size()==1&&panelAvailable(source))) {
+        if(ui::menuItem("Move to other pane",nullptr,false,canMove)) startWorkspaceTransfer(true);
+        if(ui::menuItem("Rename...","F2",false,canRename)) {
             m_contextPanel=&source; m_contextIndex=*source.selectedIndices.begin(); strcpy_s(m_renameBuf,source.entryName(m_contextIndex).c_str());m_showRenamePopup=true;
         }
-        if(ImGui::MenuItem("Delete...","Del",false,hasSelection&&panelAvailable(source))) {
+        if(ui::menuItemDanger("Delete...","Del",canDelete)) {
             m_contextPanel=&source;m_contextIndex=*source.selectedIndices.begin();m_deletePermanent=false;m_showDeleteConfirm=true;
         }
-        if(ImGui::MenuItem("New folder...",nullptr,false,fileView&&panelAvailable(source))) {
+        if(ui::menuItem("New folder...",nullptr,false,canCreate)) {
             m_contextPanel=&source;m_newFolderName[0]=0;m_showNewFolderPopup=true;
         }
         ImGui::Separator();
-        if(ImGui::MenuItem("Show hidden files",nullptr,source.showHidden)) { source.showHidden=!source.showHidden;source.needsRefresh=true; }
-        if(ImGui::MenuItem("Selection details",nullptr,false,hasSelection)) m_workspaceDrawer=1;
+        if(ui::menuItem("Show hidden files",nullptr,source.showHidden)) { source.showHidden=!source.showHidden;source.needsRefresh=true; }
+        if(ui::menuItem("Selection details",nullptr,false,hasSelection)) m_workspaceDrawer=1;
         ImGui::Separator();
-        if(ImGui::MenuItem("All commands","Ctrl+K")) m_showCommandPalette=true;
+        if(ui::menuItem("All commands","Ctrl+K")) m_showCommandPalette=true;
         ImGui::EndPopup();
     }
     ImGui::PopStyleVar(2);
-    float trailingWidth=ImGui::CalcTextSize("Compare").x+48*s+18*s;
-    ImGui::SameLine(std::max(ImGui::GetCursorPosX()+8*s,ImGui::GetWindowWidth()-trailingWidth));
     ImGui::BeginDisabled(!fileView||destination.isApps||destination.isConnections);
-    if(ui::button("Compare",ui::Icon::Compare,m_compareEnabled?ui::Appearance::Selected:ui::Appearance::Secondary,ImVec2(0,ui::controlHeight()))) {
+    ImGui::SetCursorScreenPos(ImVec2(std::round(std::max(x+8*s,origin.x+width-pad-compareW)),y));
+    if(ui::button("Compare",ui::Icon::Compare,m_compareEnabled?ui::Appearance::Selected:ui::Appearance::Secondary,ImVec2(compareW,h),"Compare the two panes")) {
         m_compareEnabled=!m_compareEnabled;m_compareDirty=true;
     }
     ImGui::EndDisabled();
-    ImGui::EndChild();ImGui::PopStyleColor();ImGui::PopStyleVar(2);
+    ImGui::EndChild();
 }
 
 void App::renderPaneHeader(FilePanel& panel, PanelSide side) {
+    (void)side;
     const float s=ui::scale();
+    const ui::Tokens& t=ui::tok();
     ImGui::PushID(&panel);
+    const bool phonePane=panel.isAndroid||panel.isApps||panel.isConnections;
     std::string title=panelDisplayName(panel);
-    std::string caption=panel.isConnections?"USB and wireless connections":"Local storage";
+    std::string status="Local storage";
+    ImVec4 statusInk=t.muted;
+    bool statusDot=false;
+    if(panel.isConnections) status="USB and wireless";
     if(panel.isAndroid||panel.isApps) {
-        int slot=panel.deviceSlot;
-        caption=panelAvailable(panel)?"Connected":"Disconnected";
-        if (!panel.pendingDeviceSerial.empty()) caption=panel.deviceOpenError.empty()?"Opening files...":"Connection unavailable";
-        if(panelAvailable(panel)) {
+        const int slot=panel.deviceSlot;
+        const bool online=panelAvailable(panel);
+        status=online?"Connected":"Disconnected";
+        statusInk=online?t.green:t.gold;
+        statusDot=true;
+        if (!panel.pendingDeviceSerial.empty()) { status=panel.deviceOpenError.empty()?"Opening files":"Unavailable"; statusInk=panel.deviceOpenError.empty()?t.accent:t.red; }
+        if(online) {
             auto& client=deviceSession(slot).client;
-            if(companion::isSerial(deviceSession(slot).serial))
-                caption+=client.isDirectConnection()?"  /  Companion app, WiFi":"  /  Companion app, USB";
-            else caption+=client.isDirectConnection()?"  /  Direct connection":"  /  ADB";
-            if(slot==0&&m_dualChannelAvailable)caption+=" + "+m_secondaryChannelType;
+            if(companion::isSerial(deviceSession(slot).serial)) status+=client.isDirectConnection()?" / Companion WiFi":" / Companion USB";
+            else status+=client.isDirectConnection()?" / Direct":" / ADB";
+            if(slot==0&&m_dualChannelAvailable) status+=" + "+m_secondaryChannelType;
         }
     }
-    ImVec2 origin=ImGui::GetCursorScreenPos();
-    float width=ImGui::GetContentRegionAvail().x;
-    bool showRoot = panel.isAndroid && !panel.isApps && !panel.isConnections && panel.pendingDeviceSerial.empty();
-    float rootWidth = showRoot ? ImGui::CalcTextSize(deviceSession(panel.deviceSlot).rootRequestPending ? "ROOT..." :
-        deviceSession(panel.deviceSlot).client.useRoot() ? "ROOT ON" : "ROOT").x + 28*s : 0;
-    float headerHeight = std::max(44*s, ImGui::GetFontSize() + 12*ui::textScale() + 14*s);
-    if (showRoot && deviceSession(panel.deviceSlot).rootRequestPending) caption = "Changing root access...";
-    float locationWidth = std::max(40*s, width - 40*s - rootWidth);
-    if(ui::button("##PaneLocation",ui::Icon::None,ui::Appearance::Quiet,ImVec2(locationWidth,headerHeight),"Choose a location"))
-        ImGui::OpenPopup("##PaneLocationMenu");
-    ui::PanelStyle paneTheme(m_resolvedLightTheme);
-    const bool phonePane=panel.isAndroid||panel.isApps||panel.isConnections;
-    const float tileSize=36*s/paneTheme.s;
-    paneTheme.tile(phonePane?ui::Icon::Phone:ui::Icon::Computer,ImVec2(origin.x,origin.y+(headerHeight-36*s)*0.5f),tileSize,
-        phonePane?ImGui::GetStyleColorVec4(ImGuiCol_CheckMark):paneTheme.blue);
-    float textWidth=std::max(1.0f,locationWidth-62*s);
-    if(ui::semiboldFont)ImGui::PushFont(ui::semiboldFont);
-    ui::drawTextClipped(ImVec2(origin.x+44*s,origin.y+4*s),title,textWidth,ImGui::GetColorU32(ImGuiCol_Text));
-    float arrowX=origin.x+44*s+std::min(textWidth,ImGui::CalcTextSize(title.c_str()).x)+6*s;
-    if(ui::semiboldFont)ImGui::PopFont();
-    ui::icon(ui::Icon::Down,ImVec2(arrowX,origin.y+4*s),14*s,ImGui::GetColorU32(ImGuiCol_TextDisabled));
-    {
-        const bool online=!phonePane||panelAvailable(panel);
-        const float captionSize=12*ui::textScale();
-        const float captionY=origin.y+ImGui::GetFontSize()+11*s;
-        ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(origin.x+47*s,captionY+captionSize*0.55f),3*s,
-            ImGui::GetColorU32(online?(phonePane?paneTheme.green:paneTheme.muted):paneTheme.gold));
-        ui::drawTextClipped(ImVec2(origin.x+55*s,captionY),caption,
-            std::max(1.0f,locationWidth-60*s),ImGui::GetColorU32(ImGuiCol_TextDisabled),captionSize);
-    }
-    if (showRoot) {
-        ImGui::SameLine(0,8*s);
-        ImGui::SetCursorScreenPos(ImVec2(origin.x + locationWidth + 8*s, origin.y + (headerHeight-ui::controlHeight())*0.5f));
-        renderDeviceRootButton(panel.deviceSlot, &panel);
-    }
-    ImGui::SameLine(0,8*s);
-    ImGui::SetCursorPosY(ImGui::GetCursorPosY()+6*s);
-    if(ui::button("##PaneInfo",ui::Icon::Info,ui::Appearance::Quiet,ImVec2(32*s,32*s),panel.isAndroid||panel.isApps?"Device details":"Local file details")) {
+    const bool showRoot=panel.isAndroid&&!panel.isApps&&!panel.isConnections&&panel.pendingDeviceSerial.empty();
+    if (showRoot&&deviceSession(panel.deviceSlot).rootRequestPending) { status="Changing root access"; statusInk=t.accent; }
+
+    const ImVec2 origin=ImGui::GetCursorScreenPos();
+    const float width=ImGui::GetContentRegionAvail().x;
+    const float height=std::round(42*s);
+    const float centerY=std::round(origin.y+height*0.5f);
+    ImDrawList* draw=ImGui::GetWindowDrawList();
+    draw->AddLine(ImVec2(origin.x,origin.y+height-1),ImVec2(origin.x+width,origin.y+height-1),ui::col(t.divider));
+
+    // Right side: info button and root toggle.
+    const float iconBtn=ui::controlHeight();
+    float right=origin.x+width-std::round(6*s);
+    ImGui::SetCursorScreenPos(ImVec2(right-iconBtn,std::round(centerY-iconBtn*0.5f)));
+    if(ui::button("##PaneInfo",ui::Icon::Info,ui::Appearance::Quiet,ImVec2(iconBtn,iconBtn),phonePane?"Device details":"Local file details")) {
         if(panel.isAndroid||panel.isApps){m_detailsDeviceSlot=panel.deviceSlot;m_workspaceDrawer=2;}
         else{m_lastFocusedPanel=&panel;m_workspaceDrawer=1;}
     }
-    ImGui::SetNextWindowSizeConstraints(ImVec2(280*s,0),ImVec2(460*s,500*s));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10*ui::scale(), 10*ui::scale()));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10*ui::scale(), 9*ui::scale()));
-    if(ImGui::BeginPopup("##PaneLocationMenu")) {
-        if(!panel.isApps&&ImGui::Selectable("This PC",!panel.isAndroid&&!panel.isConnections)) switchPanelMode(panel,false);
+    right-=iconBtn+std::round(4*s);
+    if(showRoot) {
+        auto& session=deviceSession(panel.deviceSlot);
+        const char* rootLabel=session.rootRequestPending?"ROOT...":session.connected&&session.client.useRoot()?"ROOT ON":"ROOT";
+        ImFont* mono=ui::monoMedium();
+        const float rootW=std::round(ui::textSize(mono,mono->FontSize,rootLabel).x+12*s+5*s+16*s);
+        right-=rootW;
+        ImGui::SetCursorScreenPos(ImVec2(right,std::round(centerY-11*s)));
+        renderDeviceRootButton(panel.deviceSlot,&panel);
+        right-=std::round(8*s);
+    }
+
+    // Left side: device glyph, location menu button, status badge.
+    float x=origin.x+std::round(12*s);
+    const float glyph=std::round(15*s);
+    ui::icon(phonePane?ui::Icon::Phone:ui::Icon::Computer,ImVec2(x,std::round(centerY-glyph*0.5f)),glyph,ui::col(t.text2));
+    x+=glyph+std::round(6*s);
+    ImFont* bold=ui::semibold();
+    const ImVec2 badge=ui::badgeSize(status.c_str(),statusDot);
+    const float chevron=std::round(13*s);
+    const float available=std::max(0.0f,right-x);
+    const bool showBadge=available>badge.x+120*s;
+    const float titleRoom=std::max(30*s,available-(showBadge?badge.x+8*s:0)-chevron-14*s);
+    const float titleW=std::min(titleRoom,ui::textSize(bold,bold->FontSize,title.c_str()).x);
+    const float locationW=std::round(titleW+chevron+12*s);
+    const float buttonH=std::round(26*s);
+    ImGui::SetCursorScreenPos(ImVec2(x-4*s,std::round(centerY-buttonH*0.5f)));
+    if(ImGui::InvisibleButton("##PaneLocation",ImVec2(locationW,buttonH))) ImGui::OpenPopup("##PaneLocationMenu");
+    const bool locationHovered=ImGui::IsItemHovered();
+    if(locationHovered) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        draw->AddRectFilled(ImGui::GetItemRectMin(),ImGui::GetItemRectMax(),ui::col(t.hover),4*s);
+    }
+    ui::tooltip("Choose a location");
+    ui::drawTextCentered(ImVec2(x,0),centerY,title,titleW+1,ui::col(t.text),bold);
+    ui::icon(ui::Icon::Down,ImVec2(std::round(x+titleW+4*s),std::round(centerY-chevron*0.5f)),chevron,ui::col(t.dim));
+    x+=locationW+std::round(4*s);
+    if(showBadge) {
+        const ImVec4 fill=statusDot?ui::alpha(statusInk,0.12f):(t.light?ui::alpha(t.text,0.06f):ui::hex(0x22201D));
+        ui::drawBadge(ImVec2(x,std::round(centerY-badge.y*0.5f)),status.c_str(),statusInk,fill,statusDot);
+    }
+
+    ImGui::SetNextWindowSizeConstraints(ImVec2(260*s,0),ImVec2(460*s,500*s));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(5*s, 5*s));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8*s, 2*s));
+    if(ImGui::BeginPopup("##PaneLocationMenu", ImGuiWindowFlags_NoScrollbar)) {
+        {
+            const ImVec2 cp=ImGui::GetCursorScreenPos();
+            ui::drawCaption(ImVec2(cp.x+10*s,cp.y+5*s),"Location",ui::col(t.dim));
+            ImGui::Dummy(ImVec2(1,ui::caption()->FontSize+10*s));
+        }
+        // Same Console rows as every other menu: check on the current location, state on the right in mono.
+        if(!panel.isApps&&ui::menuItem("This PC",nullptr,!panel.isAndroid&&!panel.isConnections)) switchPanelMode(panel,false);
         for(int slot=0;slot < deviceSessionCount();++slot) {
             if(deviceSession(slot).serial.empty()&&!deviceSession(slot).connected) continue;
             std::string serial=deviceSession(slot).serial;
             std::string suffix=serial.size()>6?serial.substr(serial.size()-6):serial;
-            std::string label=deviceDisplayName(slot)+" ("+suffix+")"+(!deviceSession(slot).connected?(deviceForSlot(slot).isConnecting()?" [preparing]":" [offline]"):"")+"##"+std::to_string(slot);
-            if(ImGui::Selectable(label.c_str(),(panel.isAndroid||panel.isApps)&&panel.deviceSlot==slot)) {
+            const char* state=!deviceSession(slot).connected?(deviceForSlot(slot).isConnecting()?"preparing":"offline"):suffix.c_str();
+            std::string label=deviceDisplayName(slot)+"##loc"+std::to_string(slot);
+            if(ui::menuItem(label.c_str(),state,(panel.isAndroid||panel.isApps)&&panel.deviceSlot==slot)) {
                 panel.pendingDeviceSerial.clear();panel.pendingDeviceName.clear();panel.deviceOpenError.clear();
                 if(panel.isApps) {
                     panel.deviceSlot=slot;panel.appEntries.clear();panel.selectedIndices.clear();panel.needsRefresh=true;
@@ -365,101 +366,150 @@ void App::renderPaneHeader(FilePanel& panel, PanelSide side) {
                 }
             }
         }
-        ImGui::Separator();
-        if(ImGui::Selectable("Connect a device...")) {
-            m_showConnectionsWorkspace=true;m_showAppsWorkspace=m_showBackupManager=false;m_connectionsWorkspacePanel.isConnections=true;
-        }
+        ui::menuSeparator();
+        if(ui::menuItem("Connect a device...")) switchWorkspace(Workspace::Devices);
         ImGui::EndPopup();
     }
     ImGui::PopStyleVar(2);
-    ImGui::Separator();
+    ImGui::SetCursorScreenPos(ImVec2(origin.x,origin.y+height));
+    ImGui::Dummy(ImVec2(width,0));
     ImGui::PopID();
 }
 
 void App::renderPaneNavigation(FilePanel& panel) {
     const float s=ui::scale();
-    const float height=std::max(ui::controlHeight(28), ImGui::GetFrameHeight());
+    const ui::Tokens& t=ui::tok();
+    const float h=ui::controlHeight();
+    const float rowH=h+std::round(12*s);
     bool requestEdit=m_lastFocusedPanel==&panel && ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_L);
     if(requestEdit){panel.editingPath=true;panel.pathFocusRequested=true;strcpy_s(panel.pathInput,panel.currentPath.c_str());}
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(0,0));
-    ImGui::BeginChild("##PaneNavigation",ImVec2(0,height),ImGuiChildFlags_None,ImGuiWindowFlags_NoScrollbar);
-    ImGui::PopStyleVar();
+    const ImVec2 origin=ImGui::GetCursorScreenPos();
+    const float width=ImGui::GetContentRegionAvail().x;
+    const float y=std::round(origin.y+(rowH-h)*0.5f);
+    float x=origin.x+std::round(6*s);
     auto history=[&](int step) {
         panel.navHistoryPos += step;
         const std::string path = panel.navHistory[panel.navHistoryPos];
         navigateToDirectory(panel, path);
         strcpy_s(panel.pathInput, panel.currentPath.c_str());
     };
-    ImGui::BeginDisabled(panel.navHistoryPos<=0);
-    if(ui::button("##Back",ui::Icon::Back,ui::Appearance::Quiet,ImVec2(26*s,28*s),"Back"))history(-1);
-    ImGui::EndDisabled();ImGui::SameLine(0,0);
-    ImGui::BeginDisabled(panel.navHistoryPos<0||panel.navHistoryPos+1>=(int)panel.navHistory.size());
-    if(ui::button("##Forward",ui::Icon::Forward,ui::Appearance::Quiet,ImVec2(26*s,28*s),"Forward"))history(1);
-    ImGui::EndDisabled();ImGui::SameLine(0,0);
-    if(ui::button("##Up",ui::Icon::Up,ui::Appearance::Quiet,ImVec2(26*s,28*s),"Up one folder"))navigateUp(panel);
-    ImGui::SameLine(0,5*s);
-    float available=ImGui::GetContentRegionAvail().x;
+    auto navButton=[&](const char* id,ui::Icon icon,bool enabled,const char* hint){
+        ImGui::SetCursorScreenPos(ImVec2(x,y));
+        ImGui::BeginDisabled(!enabled);
+        const bool pressed=ui::button(id,icon,ui::Appearance::Quiet,ImVec2(h,h),hint);
+        ImGui::EndDisabled();
+        x+=h;
+        return pressed&&enabled;
+    };
+    if(navButton("##Back",ui::Icon::Back,panel.navHistoryPos>0,"Back")) history(-1);
+    if(navButton("##Forward",ui::Icon::Forward,panel.navHistoryPos>=0&&panel.navHistoryPos+1<(int)panel.navHistory.size(),"Forward")) history(1);
+    if(navButton("##Up",ui::Icon::Up,true,"Up one folder")) navigateUp(panel);
+    x+=std::round(4*s);
+    const float refreshX=origin.x+width-std::round(6*s)-h;
+    const float fieldRight=refreshX-std::round(4*s);
+    const ImVec2 fieldMin(std::round(x),y), fieldMax(std::round(std::max(x+40*s,fieldRight)),y+h);
+    ImDrawList* draw=ImGui::GetWindowDrawList();
+    ImFont* mono=ui::mono();
     if(panel.editingPath) {
-        ImGui::SetNextItemWidth(available);
+        ImGui::SetCursorScreenPos(fieldMin);
+        ImGui::SetNextItemWidth(fieldMax.x-fieldMin.x);
         if(requestEdit || panel.pathFocusRequested){ImGui::SetKeyboardFocusHere();panel.pathFocusRequested=false;}
+        ImGui::PushFont(mono);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,ImVec2(9*s,std::round((h-mono->FontSize)*0.5f)));
+        ImGui::PushStyleColor(ImGuiCol_Border,ui::alpha(t.accent,0.7f));
         if(ImGui::InputText("##FolderPath",panel.pathInput,sizeof(panel.pathInput),ImGuiInputTextFlags_EnterReturnsTrue|ImGuiInputTextFlags_AutoSelectAll)) {
             std::string path=panel.pathInput;
             if(!path.empty()){navigateToDirectory(panel,path);panel.editingPath=false;}
         }
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar();
+        ImGui::PopFont();
         if(ImGui::IsKeyPressed(ImGuiKey_Escape))panel.editingPath=false;
     } else {
-        std::vector<std::pair<std::string,std::string>> crumbs;
+        draw->AddRectFilled(fieldMin,fieldMax,ui::col(t.field),4*s);
+        draw->AddRect(fieldMin,fieldMax,ui::col(t.borderStrong),4*s);
+        // Path as mono text; each segment navigates to that folder.
+        struct Crumb { std::string label, path; };
+        std::vector<Crumb> crumbs;
         std::string path=panel.currentPath;
-        char separator=panel.isAndroid?'/':'\\';
+        const char separator=panel.isAndroid?'/':'\\';
+        const std::string sepText(1,separator);
         size_t offset=0;
         if(panel.isAndroid&&path.starts_with('/')){crumbs.push_back({"/","/"});offset=1;}
-        else if(path.size()>=3&&path[1]==':'){crumbs.push_back({path.substr(0,2),path.substr(0,3)});offset=3;}
+        else if(path.size()>=2&&path[1]==':'){crumbs.push_back({path.substr(0,2)+"\\",path.substr(0,2)+"\\"});offset=std::min<size_t>(3,path.size());}
         while(offset<path.size()){
             size_t next=path.find(separator,offset);if(next==std::string::npos)next=path.size();
             if(next>offset)crumbs.push_back({path.substr(offset,next-offset),path.substr(0,next)});
             offset=next+1;
         }
-        float total=0;for(auto& crumb:crumbs)total+=ImGui::CalcTextSize(crumb.first.c_str()).x+34*s;
-        bool condensed=total>available-40*s;
-        if(condensed) {
-            if(ui::button("##ParentFolders",ui::Icon::More,ui::Appearance::Quiet,ImVec2(28*s,28*s),"Parent folders"))ImGui::OpenPopup("##ParentFolderMenu");
-            if(ImGui::BeginPopup("##ParentFolderMenu")) {
-                for(auto& crumb:crumbs)if(ImGui::MenuItem(crumb.second.c_str()))navigateToDirectory(panel,crumb.second);
-                ImGui::EndPopup();
-            }
-            ImGui::SameLine(0,2*s);
+        const float editW=std::round(h-6*s);
+        const float textLeft=fieldMin.x+std::round(9*s);
+        const float textRight=fieldMax.x-editW-std::round(6*s);
+        const float sepW=ui::textSize(mono,mono->FontSize,sepText.c_str()).x;
+        auto crumbW=[&](size_t i){return ui::textSize(mono,mono->FontSize,crumbs[i].label.c_str()).x;};
+        // Keep as many trailing segments as fit; earlier ones collapse into "...".
+        size_t first=0;
+        float total=0;
+        for(size_t i=0;i<crumbs.size();++i){
+            total+=crumbW(i);
+            if(i>0&&!(i==1&&(crumbs[0].label=="/"||crumbs[0].label.back()=='\\')))total+=sepW;
         }
-        {
-            const ImVec2 barMin=ImGui::GetCursorScreenPos();
-            const ImVec2 barMax(ImGui::GetWindowPos().x+ImGui::GetWindowWidth()-36*s,barMin.y+28*s);
-            if(barMax.x>barMin.x+20*s) {
-                ImGui::GetWindowDrawList()->AddRectFilled(barMin,barMax,ImGui::GetColorU32(ImGuiCol_FrameBg),6*s);
-                ImGui::GetWindowDrawList()->AddRect(barMin,barMax,ImGui::GetColorU32(ImGuiCol_Border),6*s);
-            }
-            ImGui::SetCursorScreenPos(ImVec2(barMin.x+3*s,barMin.y+2*s));
+        const float ellipsisW=ui::textSize(mono,mono->FontSize,"...").x+sepW;
+        while(first+1<crumbs.size()&&total+(first>0?ellipsisW:0)>textRight-textLeft) {
+            total-=crumbW(first)+sepW;
+            ++first;
         }
-        size_t first=condensed&&!crumbs.empty()?crumbs.size()-1:0;
-        for(size_t i=first;i<crumbs.size();++i){
-            if(i>first){
-                ImGui::SameLine(0,0);
-                const ImVec2 chevron=ImGui::GetCursorScreenPos();
-                ui::icon(ui::Icon::Forward,ImVec2(chevron.x+1*s,chevron.y+(24*s-12*s)*0.5f+1.5f*s),12*s,ImGui::GetColorU32(ImGuiCol_TextDisabled));
-                ImGui::Dummy(ImVec2(14*s,24*s));
-                ImGui::SameLine(0,0);
+        float cx=textLeft;
+        const float cy=std::round(y+(h-mono->FontSize)*0.5f);
+        ImGui::PushClipRect(fieldMin,ImVec2(textRight,fieldMax.y),true);
+        if(first>0) {
+            ImGui::SetCursorScreenPos(ImVec2(cx,y));
+            const float w=ui::textSize(mono,mono->FontSize,"...").x;
+            if(ImGui::InvisibleButton("##ParentFolders",ImVec2(w,h))) ImGui::OpenPopup("##ParentFolderMenu");
+            const bool hovered=ImGui::IsItemHovered();
+            if(hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            ui::tooltip("Parent folders");
+            draw->AddText(mono,mono->FontSize,ImVec2(cx,cy),ui::col(hovered?t.text:t.muted),"...");
+            cx+=w;
+            draw->AddText(mono,mono->FontSize,ImVec2(cx,cy),ui::col(t.dim),sepText.c_str());
+            cx+=sepW;
+        }
+        for(size_t i=first;i<crumbs.size();++i) {
+            if(i>first&&!(i==1&&(crumbs[0].label=="/"||crumbs[0].label.back()=='\\'))) {
+                draw->AddText(mono,mono->FontSize,ImVec2(cx,cy),ui::col(t.dim),sepText.c_str());
+                cx+=sepW;
             }
+            const float w=std::min(crumbW(i),std::max(8*s,textRight-cx));
             ImGui::PushID((int)i);
-            float remaining=std::max(24*s,ImGui::GetContentRegionAvail().x-40*s);
-            float width=std::min(remaining,ImGui::CalcTextSize(crumbs[i].first.c_str()).x+18*s);
-            const bool last=i+1==crumbs.size();
-            if(last) ImGui::PushStyleColor(ImGuiCol_TextDisabled,ImGui::GetStyleColorVec4(ImGuiCol_Text));
-            if(ui::button(crumbs[i].first.c_str(),ui::Icon::None,ui::Appearance::Quiet,ImVec2(width,24*s),crumbs[i].second.c_str()))navigateToDirectory(panel,crumbs[i].second);
-            if(last) ImGui::PopStyleColor();
+            ImGui::SetCursorScreenPos(ImVec2(cx,y));
+            const bool clicked=ImGui::InvisibleButton("##Crumb",ImVec2(std::max(1.0f,w),h));
+            const bool hovered=ImGui::IsItemHovered();
+            if(hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            ui::tooltip(crumbs[i].path.c_str());
             ImGui::PopID();
+            const bool last=i+1==crumbs.size();
+            ui::drawTextClipped(ImVec2(cx,cy),crumbs[i].label,w+1,ui::col(hovered?t.accent:last?t.text:t.text2),mono->FontSize,mono);
+            if(clicked) navigateToDirectory(panel,crumbs[i].path);
+            cx+=w;
         }
-        ImGui::SameLine(std::max(ImGui::GetCursorPosX(),ImGui::GetWindowWidth()-32*s));
-        if(ui::button("##EditPath",ui::Icon::Pencil,ui::Appearance::Quiet,ImVec2(28*s,28*s),"Edit folder path (Ctrl+L)")){panel.editingPath=true;panel.pathFocusRequested=true;strcpy_s(panel.pathInput,panel.currentPath.c_str());}
+        ImGui::PopClipRect();
+        if(ImGui::BeginPopup("##ParentFolderMenu")) {
+            for(auto& crumb:crumbs)if(ui::menuItem(crumb.path.c_str()))navigateToDirectory(panel,crumb.path);
+            ImGui::EndPopup();
+        }
+        // Empty part of the field starts editing, like a path bar.
+        if(cx<textRight-4*s) {
+            ImGui::SetCursorScreenPos(ImVec2(cx+2*s,y));
+            if(ImGui::InvisibleButton("##PathBlank",ImVec2(textRight-cx-2*s,h))){panel.editingPath=true;panel.pathFocusRequested=true;strcpy_s(panel.pathInput,panel.currentPath.c_str());}
+            if(ImGui::IsItemHovered())ImGui::SetMouseCursor(ImGuiMouseCursor_TextInput);
+        }
+        ImGui::SetCursorScreenPos(ImVec2(fieldMax.x-editW-std::round(3*s),std::round(y+3*s)));
+        if(ui::button("##EditPath",ui::Icon::Pencil,ui::Appearance::Quiet,ImVec2(editW,editW),"Edit folder path (Ctrl+L)")){panel.editingPath=true;panel.pathFocusRequested=true;strcpy_s(panel.pathInput,panel.currentPath.c_str());}
     }
-    ImGui::EndChild();
+    ImGui::SetCursorScreenPos(ImVec2(refreshX,y));
+    if(ui::button("##RefreshFolder",ui::Icon::Refresh,ui::Appearance::Quiet,ImVec2(h,h),"Refresh folder (F5)"))panel.needsRefresh=true;
+    ImGui::SetCursorScreenPos(ImVec2(origin.x,origin.y+rowH));
+    ImGui::Dummy(ImVec2(width,0));
 }
 
 namespace {
@@ -554,11 +604,13 @@ void App::renderTransferDock(float height) {
     else if (count == 1) detail = "To "+parentPath(batch->files.front().destPath);
 
     const float row = dockRowHeight();
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(18*s,12*s));
-    ImGui::PushStyleColor(ImGuiCol_ChildBg,ImGui::GetStyleColorVec4(ImGuiCol_ChildBg));
-    ImGui::BeginChild("##TransferDock",ImVec2(0,height),ImGuiChildFlags_AlwaysUseWindowPadding,
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(12*s,10*s));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding,0);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg,ui::tok().surface);
+    ImGui::BeginChild("##TransferDock",ImVec2(ImGui::GetContentRegionAvail().x,height),ImGuiChildFlags_AlwaysUseWindowPadding,
         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::PopStyleColor();
+    ImGui::PopStyleVar();
     ImDrawList* draw = ImGui::GetWindowDrawList();
     const ImVec2 winPos = ImGui::GetWindowPos();
     draw->AddLine(winPos,ImVec2(winPos.x+ImGui::GetWindowWidth(),winPos.y),ImGui::GetColorU32(ImGuiCol_Border));
@@ -571,10 +623,8 @@ void App::renderTransferDock(float height) {
     {
         const float top = ImGui::GetCursorScreenPos().y;
         const float h = ui::controlHeight();
-        const float textY = std::round(top + (h - ImGui::GetTextLineHeight()) * 0.5f);
-        ImFont* bold = ui::semiboldFont ? ui::semiboldFont : ImGui::GetFont();
-        draw->AddText(bold, ImGui::GetFontSize(), ImVec2(left, textY), text, "Transfers");
-        const float titleW = bold->CalcTextSizeA(ImGui::GetFontSize(), FLT_MAX, 0, "Transfers").x;
+        const float textY = std::round(top + (h - ImGui::GetFontSize()) * 0.5f);
+        const float titleW = ui::drawCaption(ImVec2(left, std::round(top + (h - ui::caption()->FontSize) * 0.5f)), "Transfers", ui::col(ui::tok().text2), 0.08f);
 
         struct Action { const char* id; const char* label; ui::Icon icon; bool show; };
         const Action actions[] = {
@@ -586,15 +636,21 @@ void App::renderTransferDock(float height) {
             {"##DockChannels","Channels",ui::Icon::Transfer,true},
             {"##DockDetails","Details",ui::Icon::Log,true},
         };
+        ImFont* buttonFont = ui::medium();
+        auto actionWidth = [&](const char* label) { return std::round(buttonFont->CalcTextSizeA(buttonFont->FontSize, FLT_MAX, 0, label).x + 15*s + 7*s + 20*s); };
         float actionsW = h;  // collapse button
         for (const auto& action : actions)
-            if (action.show) actionsW += ImGui::CalcTextSize(action.label).x + 48*s + 6*s;
+            if (action.show) actionsW += actionWidth(action.label) + 4*s;
         float x = right - actionsW;
-        ui::drawTextClipped(ImVec2(left + titleW + 14*s, textY), source+"  >  "+destination,
-            std::max(0.0f, x - 14*s - (left + titleW + 14*s)), muted);
+        {
+            ImFont* mono = ui::mono();
+            ui::drawTextClipped(ImVec2(left + titleW + 12*s, std::round(top + (h - mono->FontSize) * 0.5f)), source+"  ->  "+destination,
+                std::max(0.0f, x - 12*s - (left + titleW + 12*s)), muted, mono->FontSize, mono);
+        }
+        (void)textY;
         for (const auto& action : actions) {
             if (!action.show) continue;
-            const float w = ImGui::CalcTextSize(action.label).x + 48*s;
+            const float w = actionWidth(action.label);
             ImGui::SetCursorScreenPos(ImVec2(std::round(x), top));
             const bool selected = action.id == std::string("##DockChannels") && m_showTransferChannels;
             std::string id = std::string(action.label) + action.id;
@@ -615,7 +671,7 @@ void App::renderTransferDock(float height) {
                 } else if (which == "##DockChannels") m_showTransferChannels = !m_showTransferChannels;
                 else { m_transferDetailsBatch = batch; m_overlayVisible = true; }
             }
-            x += w + 6*s;
+            x += w + 4*s;
         }
         ImGui::SetCursorScreenPos(ImVec2(std::round(x), top));
         if (ui::button("##DockCollapse", ui::Icon::Down, ui::Appearance::Quiet, ImVec2(h, h), "Hide panel")) m_transferDockCollapsed = true;
@@ -626,26 +682,27 @@ void App::renderTransferDock(float height) {
     {
         const float top = ImGui::GetCursorScreenPos().y;
         const float textY = std::round(top + (row - ImGui::GetTextLineHeight()) * 0.5f);
-        draw->AddCircleFilled(ImVec2(left + 4*s, top + row * 0.5f), 4*s, ImGui::GetColorU32(tone));
+        draw->AddCircleFilled(ImVec2(left + 3.5f*s, std::round(top + row * 0.5f)), 3.5f*s, ImGui::GetColorU32(tone), 12);
         const float statusW = ImGui::CalcTextSize(status.c_str()).x;
-        draw->AddText(ImVec2(left + 16*s, textY), ImGui::GetColorU32(tone), status.c_str());
+        draw->AddText(ImVec2(left + 14*s, textY), ImGui::GetColorU32(tone), status.c_str());
         std::string trailing = amount;
         if (!rate.empty()) trailing += trailing.empty() ? rate : "    " + rate;
-        const float trailingW = ImGui::CalcTextSize(trailing.c_str()).x;
-        draw->AddText(ImVec2(right - trailingW, textY), muted, trailing.c_str());
-        const float nameX = left + 16*s + statusW + 12*s;
+        ImFont* mono = ui::mono();
+        const float trailingW = ui::textSize(mono, mono->FontSize, trailing.c_str()).x;
+        draw->AddText(mono, mono->FontSize, ImVec2(std::round(right - trailingW), std::round(top + (row - mono->FontSize) * 0.5f)), muted, trailing.c_str());
+        const float nameX = left + 14*s + statusW + 12*s;
         ui::drawTextClipped(ImVec2(nameX, textY), name, std::max(0.0f, right - trailingW - 16*s - nameX), text);
 
         const float barY = top + row + 4*s;
         const float progress = completed ? 1.0f : state == BatchState::Verifying ? batch->crcProgress.load() : batch->totalProgress.load();
-        draw->AddRectFilled(ImVec2(left, barY), ImVec2(right, barY + 6*s), ImGui::GetColorU32(ImGuiCol_FrameBgHovered), 3*s);
+        draw->AddRectFilled(ImVec2(left, barY), ImVec2(right, barY + 6*s), ui::col(ui::tok().border), 1*s);
         if (preparing || cancelling || state == BatchState::Queued) {
             const float t = std::fmod((float)ImGui::GetTime() * 0.6f, 1.0f);
             const float segment = width * 0.25f;
             const float a = left + (width + segment) * t - segment;
-            draw->AddRectFilled(ImVec2(std::max(left, a), barY), ImVec2(std::min(right, a + segment), barY + 6*s), ImGui::GetColorU32(tone), 3*s);
+            draw->AddRectFilled(ImVec2(std::max(left, a), barY), ImVec2(std::min(right, a + segment), barY + 6*s), ImGui::GetColorU32(tone), 1*s);
         } else if (progress > 0) {
-            draw->AddRectFilled(ImVec2(left, barY), ImVec2(left + width * std::clamp(progress, 0.0f, 1.0f), barY + 6*s), ImGui::GetColorU32(tone), 3*s);
+            draw->AddRectFilled(ImVec2(left, barY), ImVec2(std::round(left + width * std::clamp(progress, 0.0f, 1.0f)), barY + 6*s), ImGui::GetColorU32(tone), 1*s);
         }
         ImGui::SetCursorScreenPos(ImVec2(left, top + row + 14*s));
     }
@@ -765,30 +822,39 @@ void App::renderWorkspaceDrawer(float width, float height) {
     const float s=ui::scale();
     const float h=ui::controlHeight();
     ui::PanelStyle theme(m_resolvedLightTheme);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(16*s,14*s));
-    ImGui::BeginChild("##Inspector",ImVec2(width,height),ImGuiChildFlags_Borders|ImGuiChildFlags_AlwaysUseWindowPadding);
-    ImGui::PopStyleVar();
+    const ui::Tokens& t=ui::tok();
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(14*s,12*s));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding,0);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg,t.surface);
+    ImGui::BeginChild("##Inspector",ImVec2(width,height),ImGuiChildFlags_AlwaysUseWindowPadding);
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(2);
     ImDrawList* draw=ImGui::GetWindowDrawList();
+    {
+        const ImVec2 wp=ImGui::GetWindowPos();
+        draw->AddLine(ImVec2(wp.x,wp.y),ImVec2(wp.x,wp.y+height),theme.color(t.border));
+    }
     const float inner=ImGui::GetContentRegionAvail().x;
-    const float line=ImGui::GetTextLineHeight();
+    const float line=ImGui::GetFontSize();
     // Header
     {
         const ImVec2 p=ImGui::GetCursorScreenPos();
-        ImFont* bold=ui::semiboldFont?ui::semiboldFont:ImGui::GetFont();
         const char* title=m_workspaceDrawer==1?"Details":"Device";
-        draw->AddText(bold,ImGui::GetFontSize(),ImVec2(p.x,std::round(p.y+(h-line)*0.5f)),theme.color(theme.text),title);
+        ui::drawCaption(ImVec2(p.x,std::round(p.y+(h-ui::caption()->FontSize)*0.5f)),title,theme.color(t.text2),0.08f);
         ImGui::SetCursorScreenPos(ImVec2(p.x+inner-h,p.y));
         if(ui::button("##CloseDrawer",ui::Icon::Close,ui::Appearance::Quiet,ImVec2(h,h),"Close (Esc)"))m_workspaceDrawer=0;
-        ImGui::SetCursorScreenPos(ImVec2(p.x,p.y+h+10*s));
-        draw->AddLine(ImVec2(p.x-16*s,p.y+h+4*s),ImVec2(p.x+inner+16*s,p.y+h+4*s),theme.color(theme.border));
+        ImGui::SetCursorScreenPos(ImVec2(p.x,p.y+h+12*s));
+        draw->AddLine(ImVec2(p.x-14*s,std::round(p.y+h+6*s)),ImVec2(p.x+inner+14*s,std::round(p.y+h+6*s)),theme.color(t.border));
     }
     // Label above value, value clipped to one line with a tooltip.
     auto field=[&](const char* label,const std::string& value) {
         const ImVec2 p=ImGui::GetCursorScreenPos();
-        draw->AddText(ImVec2(p.x,p.y),theme.color(theme.muted),label);
-        ui::drawTextClipped(ImVec2(p.x,p.y+line+3*s),value.empty()?std::string("-"):value,inner,theme.color(theme.text));
-        ImGui::Dummy(ImVec2(inner,line*2+3*s));
-        if(ImGui::IsItemHovered()&&ImGui::CalcTextSize(value.c_str()).x>inner)ImGui::SetTooltip("%s",value.c_str());
+        ui::drawCaption(p,label,theme.color(t.dim));
+        ImFont* mono=ui::mono();
+        const float valueY=std::round(p.y+ui::caption()->FontSize+5*s);
+        ui::drawTextClipped(ImVec2(p.x,valueY),value.empty()?std::string("-"):value,inner,theme.color(t.text),mono->FontSize,mono);
+        ImGui::Dummy(ImVec2(inner,ui::caption()->FontSize+5*s+mono->FontSize+2*s));
+        if(ImGui::IsItemHovered()&&mono->CalcTextSizeA(mono->FontSize,FLT_MAX,0,value.c_str()).x>inner)ImGui::SetTooltip("%s",value.c_str());
         ImGui::Dummy(ImVec2(1,8*s));
     };
     auto action=[&](const char* label,ui::Icon icon,ui::Appearance look=ui::Appearance::Secondary,const char* hint=nullptr) {
@@ -797,10 +863,11 @@ void App::renderWorkspaceDrawer(float width, float height) {
         return pressed;
     };
     auto group=[&](const char* title) {
-        ImGui::Dummy(ImVec2(1,6*s));
+        ImGui::Dummy(ImVec2(1,8*s));
         const ImVec2 p=ImGui::GetCursorScreenPos();
-        draw->AddText(p,theme.color(theme.muted),title);
-        ImGui::Dummy(ImVec2(inner,line+6*s));
+        draw->AddLine(ImVec2(p.x-14*s,p.y),ImVec2(p.x+inner+14*s,p.y),theme.color(t.divider));
+        ui::drawCaption(ImVec2(p.x,p.y+10*s),title,theme.color(t.dim));
+        ImGui::Dummy(ImVec2(inner,ui::caption()->FontSize+18*s));
     };
 
     if(m_workspaceDrawer==2) {
@@ -835,7 +902,7 @@ void App::renderWorkspaceDrawer(float width, float height) {
         auto& prefs=m_prefs.pipePreferencesFor(serial);
         auto channelRow=[&](const char* label,const char* id,int& value) {
             const ImVec2 p=ImGui::GetCursorScreenPos();
-            draw->AddText(ImVec2(p.x,std::round(p.y+(h-line)*0.5f)),theme.color(theme.text),label);
+            draw->AddText(ImVec2(p.x,std::round(p.y+(h-line)*0.5f)),theme.color(t.text2),label);
             const float item=std::round((inner*0.6f-12*s)/4);
             for(int n=1;n<=4;++n) {
                 ImGui::SetCursorScreenPos(ImVec2(p.x+inner-(5-n)*(item+4*s)+4*s,p.y));
@@ -867,9 +934,9 @@ void App::renderWorkspaceDrawer(float width, float height) {
         }
         ImGui::EndDisabled();
         group("WiFi");
-        if(action("Pair over WiFi",ui::Icon::Link))openWifiPairing();
+        if(action("Pair over WiFi",ui::Icon::Qr))openWifiPairing();
         ImGui::BeginDisabled(!connected);
-        if(action("Switch to WiFi",ui::Icon::Wand)){if(!m_wizardBusy)m_wizardSerial=serial;openWifiWizard();}
+        if(action("Switch to WiFi",ui::Icon::Wifi)){if(!m_wizardBusy)m_wizardSerial=serial;openWifiWizard();}
         ImGui::EndDisabled();
     } else {
         FilePanel* panel=m_lastFocusedPanel?m_lastFocusedPanel:&m_rightPanel;
@@ -893,8 +960,8 @@ void App::renderWorkspaceDrawer(float width, float height) {
                 // Icon tile with the name
                 {
                     const ImVec2 p=ImGui::GetCursorScreenPos();
-                    const float tile=40*s;
-                    theme.tile(dir?ui::Icon::Folder:ui::Icon::File,p,tile/theme.s,dir?theme.gold:theme.blue);
+                    const float tile=std::round(36*s);
+                    theme.tile(dir?ui::Icon::Folder:ui::Icon::File,p,tile/theme.s,dir?t.accent:t.muted);
                     ui::drawTextClipped(ImVec2(p.x+tile+12*s,std::round(p.y+(tile-line)*0.5f)),name,inner-tile-12*s,theme.color(theme.text));
                     ImGui::Dummy(ImVec2(inner,tile+12*s));
                 }
@@ -908,7 +975,8 @@ void App::renderWorkspaceDrawer(float width, float height) {
                 field("Path",full);
                 const bool mcraw=name.size()>6&&_stricmp(name.c_str()+name.size()-6,".mcraw")==0;
                 ImGui::BeginDisabled(!panelAvailable(*panel));
-                if(mcraw&&action("Browse frames",ui::Icon::Folder,ui::Appearance::Primary)) {
+                if(mcraw&&action("Play",ui::Icon::Play,ui::Appearance::Primary))playMcraw(*panel,index);
+                if(mcraw&&action("Open frames to extract DNGs",ui::Icon::Folder)) {
                     if(panel->isAndroid)navigateToDirectory(*panel,full);
                     else requestMcrawMount(*panel,full);
                     m_workspaceDrawer=0;
