@@ -422,9 +422,17 @@ void App::renderSettingsPage() {
             endSettingsRow(row);
         };
         info("Application", "Fast Enough? - Android File Explorer");
-        info("Version", "1.0.23");
+        info("Version", "1.0.24");
         info("Build date", __DATE__);
         info("Made by", "JohnTheFarm3r");
+        {
+            const float h = ui::controlHeight();
+            const float w = std::round(ImGui::CalcTextSize("Support on Ko-fi").x + 52 * s);
+            SettingsRow row = beginSettingsRow("Support development", "ko-fi.com/johnthefarmer", w);
+            placeControl(row, h);
+            if (ui::button("Support on Ko-fi##SupportKofi", ui::Icon::Heart, ui::Appearance::Primary, ImVec2(w, h))) openSupportPage();
+            endSettingsRow(row);
+        }
         break;
     }
     }

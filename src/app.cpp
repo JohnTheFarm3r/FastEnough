@@ -9146,7 +9146,7 @@ void App::renderAboutPopup() {
         const float s = ui::scale();
         ui::PanelStyle theme(m_resolvedLightTheme);
         bool close = ui::dialogHeader(ui::Icon::Phone, ui::accentColor(ui::Accent::Info),
-            "Fast Enough? - Android File Explorer", "Version 1.0.23", true);
+            "Fast Enough? - Android File Explorer", "Version 1.0.24", true);
 
         ImGui::PushStyleColor(ImGuiCol_ChildBg, theme.background);
         ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6 * s);

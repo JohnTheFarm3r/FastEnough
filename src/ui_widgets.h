@@ -14,7 +14,7 @@ enum class Icon { None, Folder, File, Image, Video, Music, Archive, Apps, Phone,
     Back, Forward, Up, Down, Refresh, Search, Star, Copy, Move, Trash, Plus, Compare,
     Info, Settings, Transfer, Pause, Play, Close, More, Check, Usb, Wifi,
     Link, Help, Gear, Wand, MoreVertical, Backup, Log, Shield, Pencil, Drive,
-    Minimize, Maximize, Restore, Qr, SortUp, SortDown, Minus, Warning };
+    Minimize, Maximize, Restore, Qr, SortUp, SortDown, Minus, Warning, Heart };
 enum class Appearance { Quiet, Secondary, Primary, Selected, Danger };
 
 // Fonts. All are rebuilt by App::applyScale. Missing fonts fall back to the default font.
@@ -171,6 +171,8 @@ inline void icon(Icon type, ImVec2 position, float size, ImU32 color) {
     case Icon::Maximize: rrect(6,6,12,12,1.5f); break;
     case Icon::Restore: rrect(5,8,11,11,1.5f); line({{8,8},{8,5},{19,5},{19,16},{16,16}}); break;
     case Icon::Compare: rrect(3,4,18,16,2.5f); line({{12,4},{12,20}}); break;
+    case Icon::Heart: line({{12,20.5f},{4.2f,12.6f},{2.9f,10},{2.9f,7.6f},{4.2f,5.2f},{6.5f,4},{9,4.2f},{11,5.4f},{12,6.8f},
+        {13,5.4f},{15,4.2f},{17.5f,4},{19.8f,5.2f},{21.1f,7.6f},{21.1f,10},{19.8f,12.6f},{12,20.5f}}); break;
     case Icon::Info: circle(12,12,8.5f); line({{12,11},{12,16}}); filled(12,8,0.9f); break;
     case Icon::Warning: line({{12,3.5f},{21.5f,19.5f},{2.5f,19.5f}}, true); line({{12,10},{12,14}}); filled(12,16.8f,0.9f); break;
     case Icon::Settings:

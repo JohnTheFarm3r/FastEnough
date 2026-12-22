@@ -52,6 +52,10 @@ void App::switchWorkspace(Workspace workspace) {
     }
 }
 
+void App::openSupportPage() {
+    ShellExecuteW(nullptr, L"open", L"https://ko-fi.com/johnthefarmer", nullptr, nullptr, SW_SHOWNORMAL);
+}
+
 void App::renderNavRail(float, float) {}
 
 bool App::isTitleBarDragArea(float x, float y) const {
@@ -194,6 +198,11 @@ void App::renderTopNav(float height) {
     if (right > x + 8 * s) {
         if (tab("##NavActivity", "Activity", ui::Icon::Log, right, m_showDebugWindow)) m_showDebugWindow = !m_showDebugWindow;
         ui::tooltip("Activity log (F12)");
+    }
+    right -= tabWidth("Support");
+    if (right > x + 8 * s) {
+        if (tab("##NavSupport", "Support", ui::Icon::Heart, right, false)) openSupportPage();
+        ui::tooltip("Support the developer on Ko-fi");
     }
     ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + height));
 }
@@ -364,6 +373,7 @@ void App::renderCommandPalette() {
 
     add("App", "Register APK double-click installer", "", nullptr, true, [this] { registerApkAssociation(); });
     add("App", "About Fast Enough", "", nullptr, true, [this] { m_settingsSection = 5; switchWorkspace(Workspace::Settings); });
+    add("App", "Support on Ko-fi", "ko-fi.com/johnthefarmer", nullptr, true, [this] { openSupportPage(); });
     add("App", "Exit", "", "Alt+F4", true, [this] {
         if (m_prefs.confirmOnClose) m_showCloseConfirm = true;
         else { g_reallyQuit = true; PostMessage(g_mainHwnd, WM_CLOSE, 0, 0); }

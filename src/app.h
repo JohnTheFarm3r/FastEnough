@@ -598,6 +598,7 @@ private:
     bool m_settingsScrollToTop = false;
     Workspace currentWorkspace() const;
     void switchWorkspace(Workspace workspace);
+    void openSupportPage();
     void renderNavRail(float width, float height);
     void renderTitleBar(float height);
     void renderTopNav(float height);
